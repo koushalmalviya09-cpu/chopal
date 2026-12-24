@@ -66,11 +66,11 @@ import com.example.data.printer.BluetoothPrinterManager
 import com.example.ui.components.ChopalBottomBar
 import com.example.ui.components.ChopalTopBar
 import com.example.ui.components.TicketPreviewDialog
-import com.example.ui.screens.LicenseGateScreen
 import com.example.ui.screens.OrdersScreen
 import com.example.ui.screens.PosScreen
 import com.example.ui.screens.SalesScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SignInScreen
 import com.example.ui.screens.TablesScreen
 import com.example.ui.theme.CharcoalCanvas
 import com.example.ui.theme.CharcoalSurface
@@ -111,11 +111,13 @@ private fun ChopalRootApp() {
         }
     )
 
-    val licenseUiState by vm.licenseUiState.collectAsStateWithLifecycle()
+    val activeAccountUiState by vm.activeAccountUiState.collectAsStateWithLifecycle()
+    val hasExistingAccount by vm.hasExistingAccount.collectAsStateWithLifecycle()
+    val authError by vm.authError.collectAsStateWithLifecycle()
     val config by vm.config.collectAsStateWithLifecycle()
     val isBusy by vm.isBusy.collectAsStateWithLifecycle()
 
-    when (val state = licenseUiState) {
+    when (val state = activeAccountUiState) {
         is UiState.Loading -> {
             ChopalTheme(accentKey = "AMBER") {
                 Box(
@@ -134,32 +136,50 @@ private fun ChopalRootApp() {
         }
         is UiState.Error -> {
             ChopalTheme(accentKey = "AMBER") {
-                LicenseGateScreen(
-                    deviceCode = vm.deviceCode,
+                SignInScreen(
+                    hasExistingAccount = hasExistingAccount,
                     isBusy = isBusy,
-                    onActivate = vm::activateLicense
+                    errorMessage = authError,
+                    onClearError = vm::clearAuthError,
+                    onGoogleSuccess = vm::signInWithGoogle,
+                    onSignUp = vm::signUp,
+                    onSignIn = vm::signIn
                 )
             }
         }
         is UiState.Success -> {
-            val isActivated = state.data?.activated == true
-            if (!isActivated) {
+            val account = state.data
+            if (account == null) {
                 ChopalTheme(accentKey = config.accentKey) {
-                    LicenseGateScreen(
-                        deviceCode = vm.deviceCode,
+                    SignInScreen(
+                        hasExistingAccount = hasExistingAccount,
                         isBusy = isBusy,
-                        onActivate = vm::activateLicense
+                        errorMessage = authError,
+                        onClearError = vm::clearAuthError,
+                        onGoogleSuccess = vm::signInWithGoogle,
+                        onSignUp = vm::signUp,
+                        onSignIn = vm::signIn
                     )
                 }
             } else {
-                ChopalPosShell(vm = vm)
+                ChopalPosShell(
+                    vm = vm,
+                    accountEmail = account.email,
+                    accountName = account.displayName,
+                    accountProvider = account.provider
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ChopalPosShell(vm: ChopalViewModel) {
+private fun ChopalPosShell(
+    vm: ChopalViewModel,
+    accountEmail: String,
+    accountName: String,
+    accountProvider: String
+) {
     val snackbarHostState = remember { SnackbarHostState() }
     val destination by vm.destination.collectAsStateWithLifecycle()
     val config by vm.config.collectAsStateWithLifecycle()
@@ -341,7 +361,9 @@ private fun ChopalPosShell(vm: ChopalViewModel) {
                                     pairedPrinters = pairedPrinters,
                                     printerStatusMessage = printerMsg,
                                     syncStatus = syncStatus,
-                                    deviceCode = vm.deviceCode,
+                                    accountEmail = accountEmail,
+                                    accountName = accountName,
+                                    accountProvider = accountProvider,
                                     requiredBluetoothPermissions = vm.requiredBluetoothPermissions(),
                                     onUpdateConfig = vm::updateConfig,
                                     onSaveCategory = vm::saveCategory,
@@ -355,7 +377,7 @@ private fun ChopalPosShell(vm: ChopalViewModel) {
                                     onRefreshPrinters = vm::refreshPairedPrinters,
                                     onTestKot = vm::testPrintKot,
                                     onTestBill = vm::testPrintBill,
-                                    onLockApp = vm::lockApp
+                                    onSignOut = vm::signOut
                                 )
                             }
                         }

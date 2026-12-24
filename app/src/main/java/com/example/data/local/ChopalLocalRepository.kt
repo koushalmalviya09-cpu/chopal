@@ -103,6 +103,97 @@ class ChopalLocalRepository(
         )
     }
 
+    // --- Local Accounts & Session ---
+
+    fun observeActiveAccount(): Flow<LocalAccountEntity?> = dao.observeActiveAccount()
+
+    fun observeAccountCount(): Flow<Int> = dao.observeAccountCount()
+
+    suspend fun signUpLocalAccount(
+        displayName: String,
+        emailRaw: String,
+        password: String
+    ): Result<LocalAccountEntity> = runLocal {
+        val email = LocalAuthManager.normalizeEmail(emailRaw)
+        val cleanName = displayName.trim().take(60)
+            .ifBlank { email.substringBefore("@").replaceFirstChar { it.uppercase() } }
+        require(LocalAuthManager.isValidEmail(email)) { "Enter a valid email address." }
+        require(password.length >= 4) { "Password must be at least 4 characters." }
+
+        db.withTransaction {
+            val existing = dao.getAccountByEmail(email)
+            require(existing == null) { "An account with this email already exists. Switch to Sign In." }
+            val salt = LocalAuthManager.generateSaltHex()
+            val hash = LocalAuthManager.hashPassword(password, salt)
+            val entity = LocalAccountEntity(
+                email = email,
+                displayName = cleanName,
+                passwordHash = hash,
+                passwordSalt = salt,
+                provider = "LOCAL",
+                isActiveSession = true,
+                createdAtMillis = System.currentTimeMillis()
+            )
+            dao.clearActiveSessions()
+            dao.upsertAccount(entity)
+            entity
+        }
+    }
+
+    suspend fun signInLocalAccount(
+        emailRaw: String,
+        password: String
+    ): Result<LocalAccountEntity> = runLocal {
+        val email = LocalAuthManager.normalizeEmail(emailRaw)
+        require(LocalAuthManager.isValidEmail(email)) { "Enter a valid email address." }
+        require(password.isNotEmpty()) { "Enter your password." }
+
+        val account = dao.getAccountByEmail(email)
+            ?: error("No account found for $email. Switch to Sign Up to create one.")
+        if (account.provider == "GOOGLE" && account.passwordHash.isBlank()) {
+            error("This email was set up with Google Sign-In. Tap Continue with Google above.")
+        }
+        check(LocalAuthManager.verifyPassword(password, account.passwordSalt, account.passwordHash)) {
+            "Incorrect password. Please try again."
+        }
+        db.withTransaction {
+            dao.clearActiveSessions()
+            dao.setActiveSession(email)
+        }
+        account.copy(isActiveSession = true)
+    }
+
+    suspend fun signInWithGoogleProfile(profile: GoogleProfile): Result<LocalAccountEntity> = runLocal {
+        val email = LocalAuthManager.normalizeEmail(profile.email)
+        require(email.isNotBlank()) { "Google account email missing." }
+        db.withTransaction {
+            val existing = dao.getAccountByEmail(email)
+            val entity = if (existing != null) {
+                existing.copy(
+                    displayName = profile.displayName.ifBlank { existing.displayName },
+                    isActiveSession = true
+                )
+            } else {
+                LocalAccountEntity(
+                    email = email,
+                    displayName = profile.displayName.ifBlank { email.substringBefore("@") },
+                    passwordHash = "",
+                    passwordSalt = "",
+                    provider = "GOOGLE",
+                    isActiveSession = true,
+                    createdAtMillis = System.currentTimeMillis()
+                )
+            }
+            dao.clearActiveSessions()
+            dao.upsertAccount(entity)
+            entity
+        }
+    }
+
+    suspend fun signOutAccount(): Result<Unit> = runLocal {
+        dao.clearActiveSessions()
+    }
+
     // --- Initial Seeding & Reset ---
 
     suspend fun ensureSeeded(): Result<Unit> = runLocal {

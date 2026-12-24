@@ -30,6 +30,25 @@ interface ChopalDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertLicense(license: LicenseEntity)
 
+    // --- Local Accounts & Session ---
+    @Query("SELECT * FROM local_accounts WHERE isActiveSession = 1 LIMIT 1")
+    fun observeActiveAccount(): Flow<LocalAccountEntity?>
+
+    @Query("SELECT COUNT(*) FROM local_accounts")
+    fun observeAccountCount(): Flow<Int>
+
+    @Query("SELECT * FROM local_accounts WHERE email = :email LIMIT 1")
+    suspend fun getAccountByEmail(email: String): LocalAccountEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAccount(account: LocalAccountEntity)
+
+    @Query("UPDATE local_accounts SET isActiveSession = 0")
+    suspend fun clearActiveSessions()
+
+    @Query("UPDATE local_accounts SET isActiveSession = 1 WHERE email = :email")
+    suspend fun setActiveSession(email: String)
+
     // --- Categories ---
     @Query("SELECT * FROM categories ORDER BY sortOrder ASC")
     fun observeCategories(): Flow<List<CategoryEntity>>

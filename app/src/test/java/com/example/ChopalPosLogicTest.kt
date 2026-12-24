@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.local.LicenseManager
+import com.example.data.local.LocalAuthManager
 import com.example.data.model.DiscountType
 import com.example.data.model.OrderCalculator
 import com.example.data.model.OrderLineItem
@@ -218,6 +219,25 @@ class ChopalPosLogicTest {
         assertFalse(LicenseManager.verifyActivationCode(deviceCode, "ABCD-1234"))
         assertFalse(LicenseManager.verifyActivationCode("CHOP-99ZZ-00YY", expected))
         assertFalse(LicenseManager.verifyActivationCode(deviceCode, expected + "A"))
+    }
+
+    @Test
+    fun localAuthManager_validatesEmailAndSaltedPasswordHash() {
+        assertTrue(LocalAuthManager.isValidEmail("koushalmalviya222@gmail.com"))
+        assertEquals("koushal@example.com", LocalAuthManager.normalizeEmail("  Koushal@Example.COM "))
+        assertFalse(LocalAuthManager.isValidEmail("not-an-email"))
+        assertFalse(LocalAuthManager.isValidEmail(""))
+
+        val salt1 = LocalAuthManager.generateSaltHex()
+        val salt2 = LocalAuthManager.generateSaltHex()
+        val hash1 = LocalAuthManager.hashPassword("secret123", salt1)
+        val hash2 = LocalAuthManager.hashPassword("secret123", salt2)
+
+        assertFalse(salt1 == salt2)
+        assertFalse(hash1 == hash2)
+        assertTrue(LocalAuthManager.verifyPassword("secret123", salt1, hash1))
+        assertFalse(LocalAuthManager.verifyPassword("wrong", salt1, hash1))
+        assertFalse(LocalAuthManager.verifyPassword("", salt1, hash1))
     }
 
     private fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {

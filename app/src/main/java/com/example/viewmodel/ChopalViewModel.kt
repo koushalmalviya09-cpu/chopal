@@ -3,8 +3,8 @@ package com.example.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.ChopalLocalRepository
-import com.example.data.local.LicenseEntity
-import com.example.data.local.LicenseManager
+import com.example.data.local.GoogleProfile
+import com.example.data.local.LocalAccountEntity
 import com.example.data.local.ObservedData
 import com.example.data.model.DiningTable
 import com.example.data.model.DiscountType
@@ -115,9 +115,17 @@ class ChopalViewModel(
 
     private val _seedingDone = MutableStateFlow(false)
 
-    val licenseUiState: StateFlow<UiState<LicenseEntity?>> =
-        repository.observeLicense()
-            .toUiStateFlow("Failed to check app activation status")
+    private val _authError = MutableStateFlow<String?>(null)
+    val authError: StateFlow<String?> = _authError.asStateFlow()
+
+    val activeAccountUiState: StateFlow<UiState<LocalAccountEntity?>> =
+        repository.observeActiveAccount()
+            .toUiStateFlow("Failed to check account session")
+
+    val hasExistingAccount: StateFlow<Boolean> =
+        repository.observeAccountCount()
+            .map { it > 0 }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
 
     private val configObserved: StateFlow<UiState<ObservedData<RestaurantConfig?>>> =
         repository.observeConfig()
@@ -208,31 +216,76 @@ class ChopalViewModel(
         refreshPairedPrinters()
     }
 
-    fun activateLicense(utrReference: String, enteredCode: String): Boolean {
-        if (!LicenseManager.verifyActivationCode(deviceCode, enteredCode)) {
-            return false
-        }
+    fun clearAuthError() {
+        _authError.value = null
+    }
+
+    fun signUp(displayName: String, email: String, password: String) {
+        if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
+            _authError.value = null
             try {
-                repository.activateLicense(deviceCode, utrReference)
-                    .onSuccess { emitMessage("Chopal POS unlocked on this device!") }
-                    .onFailure { emitMessage("Could not save activation: ${it.localizedMessage ?: "Retry"}") }
+                repository.signUpLocalAccount(displayName, email, password)
+                    .onSuccess { account ->
+                        emitMessage("Welcome, ${account.displayName}!")
+                    }
+                    .onFailure { err ->
+                        _authError.value = err.message ?: "Could not create account."
+                    }
             } finally {
                 _isBusy.value = false
             }
         }
-        return true
     }
 
-    fun lockApp() {
+    fun signIn(email: String, password: String) {
+        if (_isBusy.value) return
         viewModelScope.launch {
-            repository.deactivateLicense(deviceCode)
+            _isBusy.value = true
+            _authError.value = null
+            try {
+                repository.signInLocalAccount(email, password)
+                    .onSuccess { account ->
+                        emitMessage("Signed in as ${account.email}")
+                    }
+                    .onFailure { err ->
+                        _authError.value = err.message ?: "Could not sign in."
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun signInWithGoogle(profile: GoogleProfile) {
+        if (_isBusy.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            _authError.value = null
+            try {
+                repository.signInWithGoogleProfile(profile)
+                    .onSuccess { account ->
+                        emitMessage("Signed in with Google (${account.email})")
+                    }
+                    .onFailure { err ->
+                        _authError.value = err.message ?: "Could not save Google account."
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            repository.signOutAccount()
                 .onSuccess {
                     _destination.value = AppDestination.TABLES
-                    emitMessage("App locked. Enter activation code to reopen.")
+                    _authError.value = null
+                    emitMessage("Signed out")
                 }
-                .onFailure { emitMessage("Could not lock app: ${it.localizedMessage ?: "Retry"}") }
+                .onFailure { emitMessage("Could not sign out: ${it.localizedMessage ?: "Retry"}") }
         }
     }
 

@@ -6,6 +6,8 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.model.BillLineSummary
 import com.example.data.model.DiningTable
 import com.example.data.model.KotBatch
@@ -178,6 +180,17 @@ data class LicenseEntity(
     val deviceCode: String = "",
     val utrReference: String = "",
     val activatedAtMillis: Long = 0L
+)
+
+@Entity(tableName = "local_accounts")
+data class LocalAccountEntity(
+    @PrimaryKey val email: String,
+    val displayName: String,
+    val passwordHash: String,
+    val passwordSalt: String,
+    val provider: String, // "LOCAL" or "GOOGLE"
+    val isActiveSession: Boolean = false,
+    val createdAtMillis: Long = System.currentTimeMillis()
 )
 
 // --- JSON & Model Mapping Helpers ---
@@ -473,9 +486,10 @@ fun BillEntity.toModel(): SettledBill = SettledBill(
         TableEntity::class,
         OrderEntity::class,
         BillEntity::class,
-        LicenseEntity::class
+        LicenseEntity::class,
+        LocalAccountEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class ChopalDatabase : RoomDatabase() {
@@ -485,13 +499,35 @@ abstract class ChopalDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: ChopalDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_accounts` (
+                        `email` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `passwordHash` TEXT NOT NULL,
+                        `passwordSalt` TEXT NOT NULL,
+                        `provider` TEXT NOT NULL,
+                        `isActiveSession` INTEGER NOT NULL DEFAULT 0,
+                        `createdAtMillis` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`email`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): ChopalDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     ChopalDatabase::class.java,
                     "chopal_pos_local.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

@@ -33,10 +33,11 @@ import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Print
@@ -107,7 +108,9 @@ fun SettingsScreen(
     pairedPrinters: List<PairedPrinterDevice>,
     printerStatusMessage: String,
     syncStatus: SyncStatus,
-    deviceCode: String,
+    accountEmail: String,
+    accountName: String,
+    accountProvider: String,
     requiredBluetoothPermissions: Array<String>,
     onUpdateConfig: (Map<String, Any>, String?) -> Unit,
     onSaveCategory: (String?, String, String, Long) -> Unit,
@@ -121,7 +124,7 @@ fun SettingsScreen(
     onRefreshPrinters: () -> Unit,
     onTestKot: () -> Unit,
     onTestBill: () -> Unit,
-    onLockApp: () -> Unit
+    onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -689,19 +692,25 @@ fun SettingsScreen(
             }
         }
 
-        // 7. License, Support & On-Device Storage
+        // 7. Account, UPI Payment & Support
         item {
             SettingsAccordion(
-                title = "License & Support",
-                subtitle = "${syncStatus.label} • ${LicenseManager.OWNER_EMAIL}",
+                title = "Account, UPI & Support",
+                subtitle = "$accountEmail • ${syncStatus.label}",
                 icon = Icons.Rounded.CloudDone,
-                expanded = expandedSection == "LICENSE",
-                testTag = "settings_section_license",
-                onToggle = { expandedSection = if (expandedSection == "LICENSE") "" else "LICENSE" }
+                expanded = expandedSection == "ACCOUNT",
+                testTag = "settings_section_account",
+                onToggle = { expandedSection = if (expandedSection == "ACCOUNT") "" else "ACCOUNT" }
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val providerLabel = if (accountProvider == "GOOGLE") "Google Sign-In" else "Email Account"
                     Text(
-                        "Storage mode: On-Device (${syncStatus.label}). All tables, orders, KOTs, bills, and settings are saved locally on this phone with zero sign-in required.",
+                        "Signed in as $accountName ($accountEmail) via $providerLabel.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = InkPrimary
+                    )
+                    Text(
+                        "Storage mode: On-Device (${syncStatus.label}). All tables, orders, KOTs, bills, and settings stay saved on this phone.",
                         style = MaterialTheme.typography.bodySmall,
                         color = InkSecondary
                     )
@@ -716,36 +725,26 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Device Code", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
-                                Text(deviceCode, style = MaterialTheme.typography.bodyMedium, color = InkPrimary, fontWeight = FontWeight.SemiBold)
-                            }
-                            IconButton(onClick = {
-                                clipboard.setText(AnnotatedString(deviceCode))
-                                Toast.makeText(context, "Device Code copied", Toast.LENGTH_SHORT).show()
-                            }) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy Device Code", tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                    }
-                    Surface(
-                        color = CharcoalElevated,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
                                 Text("UPI Payment ID", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
                                 Text(LicenseManager.OWNER_UPI_ID, style = MaterialTheme.typography.bodyMedium, color = InkPrimary, fontWeight = FontWeight.SemiBold)
                             }
-                            IconButton(onClick = {
-                                clipboard.setText(AnnotatedString(LicenseManager.OWNER_UPI_ID))
-                                Toast.makeText(context, "UPI ID copied", Toast.LENGTH_SHORT).show()
-                            }) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy UPI ID", tint = MaterialTheme.colorScheme.primary)
+                            Row {
+                                IconButton(onClick = {
+                                    clipboard.setText(AnnotatedString(LicenseManager.OWNER_UPI_ID))
+                                    Toast.makeText(context, "UPI ID copied", Toast.LENGTH_SHORT).show()
+                                }) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy UPI ID", tint = MaterialTheme.colorScheme.primary)
+                                }
+                                IconButton(onClick = {
+                                    val intent = Intent(Intent.ACTION_VIEW, LicenseManager.buildUpiPaymentUri(accountEmail))
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(intent, "Pay with UPI"))
+                                    }.onFailure {
+                                        Toast.makeText(context, "No UPI app found. Pay to ${LicenseManager.OWNER_UPI_ID}", Toast.LENGTH_LONG).show()
+                                    }
+                                }) {
+                                    Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = "Pay via UPI", tint = MaterialTheme.colorScheme.primary)
+                                }
                             }
                         }
                     }
@@ -772,7 +771,7 @@ fun SettingsScreen(
                                 }
                                 IconButton(onClick = {
                                     val emailIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${LicenseManager.OWNER_EMAIL}")).apply {
-                                        putExtra(Intent.EXTRA_SUBJECT, "Chopal POS Support - $deviceCode")
+                                        putExtra(Intent.EXTRA_SUBJECT, "Chopal POS Support - $accountEmail")
                                     }
                                     runCatching {
                                         context.startActivity(Intent.createChooser(emailIntent, "Email Support"))
@@ -786,13 +785,13 @@ fun SettingsScreen(
                         }
                     }
                     Button(
-                        onClick = onLockApp,
+                        onClick = onSignOut,
                         colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = Color.Black),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("lock_app_button")
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("sign_out_button")
                     ) {
-                        Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Lock / Activation Screen", fontWeight = FontWeight.Bold)
+                        Text("Sign Out", fontWeight = FontWeight.Bold)
                     }
                 }
             }
