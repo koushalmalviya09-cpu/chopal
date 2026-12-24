@@ -16,11 +16,14 @@ import com.example.data.model.RestaurantConfig
 import com.example.data.model.RestaurantOrder
 import com.example.data.model.SettledBill
 import com.example.data.model.TableStatus
+import com.example.data.model.naturalCodeComparator
+import com.example.data.model.safeFinite
 import com.example.data.seed.ChopalSeedData
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
+import java.util.UUID
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -170,7 +173,10 @@ class ChopalRepository(
                     val list = snap.toObjects(
                         DiningTable::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedWith(compareBy({ it.zone }, { it.code }))
+                    ).sortedWith(Comparator { a, b ->
+                        val zoneCmp = a.zone.compareTo(b.zone, ignoreCase = true)
+                        if (zoneCmp != 0) zoneCmp else naturalCodeComparator(a.code, b.code)
+                    })
                     ObservedData(
                         value = list,
                         meta = SnapshotMeta(
@@ -220,7 +226,10 @@ class ChopalRepository(
                     val list = snap.toObjects(
                         SettledBill::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedByDescending { it.createdAt?.seconds ?: 0L }
+                    ).sortedWith(
+                        compareByDescending<SettledBill> { it.createdAt?.seconds ?: 0L }
+                            .thenByDescending { it.createdAt?.nanoseconds ?: 0 }
+                    )
                     ObservedData(
                         value = list,
                         meta = SnapshotMeta(
@@ -376,38 +385,76 @@ class ChopalRepository(
         path = "restaurants/$userId/menu_items"
     ) {
         val uid = requireUserId()
-        check(uid == userId)
+        check(uid == userId) { "Signed-in user mismatch" }
+
+        // Read existing IDs so we call update() (preserving immutable createdAt) on existing docs
+        val existingCatIds = categoriesCol(uid).get().await().documents.mapTo(mutableSetOf()) { it.id }
+        val existingItemIds = menuItemsCol(uid).get().await().documents.mapTo(mutableSetOf()) { it.id }
+
         val batch = db.batch()
         ChopalSeedData.categories.forEach { cat ->
-            batch.set(
-                categoriesCol(uid).document(cat.id),
-                mapOf(
-                    "name" to cat.name,
-                    "sortOrder" to cat.sortOrder,
-                    "prepStation" to cat.prepStation.name,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val ref = categoriesCol(uid).document(cat.id)
+            if (existingCatIds.contains(cat.id)) {
+                batch.update(
+                    ref,
+                    mapOf(
+                        "name" to cat.name,
+                        "sortOrder" to cat.sortOrder,
+                        "prepStation" to cat.prepStation.name,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
+            } else {
+                batch.set(
+                    ref,
+                    mapOf(
+                        "name" to cat.name,
+                        "sortOrder" to cat.sortOrder,
+                        "prepStation" to cat.prepStation.name,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
         }
         ChopalSeedData.menuItems.forEach { item ->
-            batch.set(
-                menuItemsCol(uid).document(item.id),
-                mapOf(
-                    "name" to item.name,
-                    "categoryId" to item.categoryId,
-                    "description" to item.description,
-                    "price" to item.price,
-                    "halfPrice" to item.halfPrice,
-                    "veg" to item.veg,
-                    "available" to true,
-                    "prepStation" to item.prepStation.name,
-                    "modifiers" to item.modifiers,
-                    "sortOrder" to item.sortOrder,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val ref = menuItemsCol(uid).document(item.id)
+            if (existingItemIds.contains(item.id)) {
+                batch.update(
+                    ref,
+                    mapOf(
+                        "name" to item.name,
+                        "categoryId" to item.categoryId,
+                        "description" to item.description,
+                        "price" to item.price,
+                        "halfPrice" to item.halfPrice,
+                        "veg" to item.veg,
+                        "available" to true,
+                        "prepStation" to item.prepStation.name,
+                        "modifiers" to item.modifiers,
+                        "sortOrder" to item.sortOrder,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
+            } else {
+                batch.set(
+                    ref,
+                    mapOf(
+                        "name" to item.name,
+                        "categoryId" to item.categoryId,
+                        "description" to item.description,
+                        "price" to item.price,
+                        "halfPrice" to item.halfPrice,
+                        "veg" to item.veg,
+                        "available" to true,
+                        "prepStation" to item.prepStation.name,
+                        "modifiers" to item.modifiers,
+                        "sortOrder" to item.sortOrder,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
         }
         batch.commit().await()
     }
@@ -417,12 +464,36 @@ class ChopalRepository(
     suspend fun updateConfigFields(userId: String, updates: Map<String, Any>): Result<Unit> =
         runMutation(OperationType.UPDATE, "restaurants/$userId") {
             val uid = requireUserId()
-            check(uid == userId)
-            val payload = updates.toMutableMap().apply {
-                remove("userId")
-                remove("createdAt")
-                put("updatedAt", FieldValue.serverTimestamp())
+            check(uid == userId) { "Signed-in user mismatch" }
+            val allowedKeys = setOf(
+                "restaurantName", "tagline", "address", "phone", "gstin", "fssai",
+                "websiteUrl", "invoiceFooter", "currencySymbol", "gstRatePercent",
+                "gstInclusive", "serviceChargePercent", "packingCharge", "roundOffEnabled",
+                "discountPresets", "acceptCash", "acceptUpi", "acceptCard",
+                "kotPrinterName", "kotPrinterAddress", "billPrinterName", "billPrinterAddress",
+                "separatePrinters", "paperWidthMm", "printCopies", "autoCut",
+                "openCashDrawer", "showGstBreakdown", "showFssai", "showWebsiteUrl",
+                "showKotNotes", "accentKey", "gridDensity", "hapticEnabled", "soundEnabled"
+            )
+            val payload = mutableMapOf<String, Any>()
+            updates.forEach { (key, value) ->
+                if (key !in allowedKeys) return@forEach
+                val normalized: Any = when (key) {
+                    "restaurantName" -> (value as? String)?.trim()?.take(80)?.ifEmpty { "Chopal" } ?: "Chopal"
+                    "currencySymbol" -> (value as? String)?.trim()?.take(8)?.ifEmpty { "₹" } ?: "₹"
+                    "paperWidthMm" -> when (val n = (value as? Number)?.toLong()) {
+                        80L -> 80L
+                        else -> if (n == 58L) 58L else 58L
+                    }
+                    "printCopies" -> ((value as? Number)?.toLong() ?: 1L).coerceIn(1L, 5L)
+                    "gstRatePercent" -> safeFinite((value as? Number)?.toDouble() ?: 5.0, 0.0, 40.0)
+                    "serviceChargePercent" -> safeFinite((value as? Number)?.toDouble() ?: 0.0, 0.0, 30.0)
+                    "packingCharge" -> safeFinite((value as? Number)?.toDouble() ?: 0.0, 0.0, 5000.0)
+                    else -> value
+                }
+                payload[key] = normalized
             }
+            payload["updatedAt"] = FieldValue.serverTimestamp()
             restaurantDoc(uid).update(payload).await()
         }
 
@@ -436,6 +507,7 @@ class ChopalRepository(
         sortOrder: Long
     ): Result<Unit> = runMutation(OperationType.WRITE, "restaurants/$userId/categories") {
         val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch" }
         val trimmed = name.trim().take(60)
         require(trimmed.isNotEmpty()) { "Category name cannot be empty" }
         if (existingId.isNullOrBlank()) {
@@ -464,6 +536,9 @@ class ChopalRepository(
     suspend fun deleteCategory(userId: String, categoryId: String): Result<Unit> =
         runMutation(OperationType.DELETE, "restaurants/$userId/categories/$categoryId") {
             val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch" }
+            val referencing = menuItemsCol(uid).whereEqualTo("categoryId", categoryId).limit(1).get().await()
+            check(referencing.isEmpty) { "Move or delete dishes in this category first." }
             categoriesCol(uid).document(categoryId).delete().await()
         }
 
@@ -484,9 +559,13 @@ class ChopalRepository(
         sortOrder: Long
     ): Result<Unit> = runMutation(OperationType.WRITE, "restaurants/$userId/menu_items") {
         val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch" }
         val trimmedName = name.trim().take(100)
         require(trimmedName.isNotEmpty()) { "Dish name is required" }
         require(categoryId.isNotBlank()) { "Category is required" }
+        val safePrice = safeFinite(price, 0.0, 100000.0)
+        val safeHalf = safeFinite(halfPrice, 0.0, 100000.0)
+        require(safeHalf == 0.0 || safeHalf <= safePrice) { "Half portion price cannot exceed Full price." }
         val cleanMods = modifiers.map { it.trim().take(40) }.filter { it.isNotEmpty() }.take(20)
         if (existingId.isNullOrBlank()) {
             menuItemsCol(uid).document().set(
@@ -494,8 +573,8 @@ class ChopalRepository(
                     "name" to trimmedName,
                     "categoryId" to categoryId,
                     "description" to description.trim().take(280),
-                    "price" to price.coerceIn(0.0, 100000.0),
-                    "halfPrice" to halfPrice.coerceIn(0.0, 100000.0),
+                    "price" to safePrice,
+                    "halfPrice" to safeHalf,
                     "veg" to veg,
                     "available" to available,
                     "prepStation" to prepStation,
@@ -511,8 +590,8 @@ class ChopalRepository(
                     "name" to trimmedName,
                     "categoryId" to categoryId,
                     "description" to description.trim().take(280),
-                    "price" to price.coerceIn(0.0, 100000.0),
-                    "halfPrice" to halfPrice.coerceIn(0.0, 100000.0),
+                    "price" to safePrice,
+                    "halfPrice" to safeHalf,
                     "veg" to veg,
                     "available" to available,
                     "prepStation" to prepStation,
@@ -527,6 +606,7 @@ class ChopalRepository(
     suspend fun toggleItemAvailability(userId: String, itemId: String, available: Boolean): Result<Unit> =
         runMutation(OperationType.UPDATE, "restaurants/$userId/menu_items/$itemId") {
             val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch" }
             menuItemsCol(uid).document(itemId).update(
                 mapOf(
                     "available" to available,
@@ -538,6 +618,7 @@ class ChopalRepository(
     suspend fun deleteMenuItem(userId: String, itemId: String): Result<Unit> =
         runMutation(OperationType.DELETE, "restaurants/$userId/menu_items/$itemId") {
             val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch" }
             menuItemsCol(uid).document(itemId).delete().await()
         }
 
@@ -552,10 +633,16 @@ class ChopalRepository(
         capacity: Long
     ): Result<Unit> = runMutation(OperationType.WRITE, "restaurants/$userId/tables") {
         val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch" }
         val cleanCode = code.trim().uppercase().take(20)
         val cleanName = name.trim().take(60).ifEmpty { "Table $cleanCode" }
         val cleanZone = zone.trim().take(50).ifEmpty { "Main Hall" }
         require(cleanCode.isNotEmpty()) { "Table code is required" }
+
+        val dupSnap = tablesCol(uid).whereEqualTo("code", cleanCode).get().await()
+        val hasDuplicate = dupSnap.documents.any { it.id != existingId }
+        require(!hasDuplicate) { "Table code $cleanCode already exists." }
+
         if (existingId.isNullOrBlank()) {
             tablesCol(uid).document().set(
                 mapOf(
@@ -587,12 +674,23 @@ class ChopalRepository(
     suspend fun deleteTable(userId: String, tableId: String): Result<Unit> =
         runMutation(OperationType.DELETE, "restaurants/$userId/tables/$tableId") {
             val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch" }
+            val snap = tablesCol(uid).document(tableId).get().await()
+            val activeOrderId = snap.getString("activeOrderId").orEmpty()
+            val status = snap.getString("status").orEmpty()
+            check(activeOrderId.isBlank() && status != TableStatus.OCCUPIED.name && status != TableStatus.BILLED.name) {
+                "Settle or transfer the active order on this table before deleting it."
+            }
             tablesCol(uid).document(tableId).delete().await()
         }
 
     suspend fun setTableReserved(userId: String, tableId: String, reserved: Boolean): Result<Unit> =
         runMutation(OperationType.UPDATE, "restaurants/$userId/tables/$tableId") {
             val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch" }
+            val snap = tablesCol(uid).document(tableId).get().await()
+            val activeOrderId = snap.getString("activeOrderId").orEmpty()
+            check(activeOrderId.isBlank()) { "Cannot reserve a table with an active order." }
             tablesCol(uid).document(tableId).update(
                 mapOf(
                     "status" to if (reserved) TableStatus.RESERVED.name else TableStatus.AVAILABLE.name,
@@ -607,6 +705,8 @@ class ChopalRepository(
         targetTable: DiningTable
     ): Result<Unit> = runMutation(OperationType.WRITE, "restaurants/$userId/tables") {
         val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch" }
+        require(sourceTable.id != targetTable.id) { "Choose a different destination table." }
         require(sourceTable.activeOrderId.isNotBlank()) { "Source table has no active order" }
         val batch = db.batch()
         batch.update(
@@ -649,18 +749,56 @@ class ChopalRepository(
         config: RestaurantConfig
     ): Result<Unit> = runMutation(OperationType.WRITE, "restaurants/$userId/orders") {
         val uid = requireUserId()
-        val combinedItems = targetOrder.parsedItems() + sourceOrder.parsedItems()
-        val combinedKots = targetOrder.parsedKotBatches() + sourceOrder.parsedKotBatches()
+        check(uid == userId) { "Signed-in user mismatch" }
+        require(sourceTable.id != targetTable.id && sourceOrder.id != targetOrder.id) {
+            "Select two different tables to merge."
+        }
+        val srcStatus = OrderStatus.fromRaw(sourceOrder.status)
+        val tgtStatus = OrderStatus.fromRaw(targetOrder.status)
+        check(srcStatus != OrderStatus.SETTLED && srcStatus != OrderStatus.CANCELLED) {
+            "Source order is already closed."
+        }
+        check(tgtStatus != OrderStatus.SETTLED && tgtStatus != OrderStatus.CANCELLED) {
+            "Target order is already closed."
+        }
+
+        val usedIds = mutableSetOf<String>()
+        val combinedItems = (targetOrder.parsedItems() + sourceOrder.parsedItems()).map { line ->
+            val uniqueId = if (line.lineId.isBlank() || !usedIds.add(line.lineId)) {
+                val fresh = UUID.randomUUID().toString()
+                usedIds.add(fresh)
+                fresh
+            } else {
+                line.lineId
+            }
+            line.copy(lineId = uniqueId)
+        }.take(100)
+        val combinedKots = (targetOrder.parsedKotBatches() + sourceOrder.parsedKotBatches()).take(50)
+        val hasUnsentItems = combinedItems.any { it.unsentQty > 0 }
+        val nextTargetTableStatus = if (hasUnsentItems && targetTable.status == TableStatus.BILLED.name) {
+            TableStatus.OCCUPIED.name
+        } else {
+            targetTable.status
+        }
+        val nextTargetOrderStatus = if (hasUnsentItems && tgtStatus == OrderStatus.BILLED) {
+            OrderStatus.PREPARING.name
+        } else {
+            targetOrder.status
+        }
+
         val orderType = OrderType.fromRaw(targetOrder.orderType)
         val discountType = DiscountType.fromRaw(targetOrder.discountType)
+        val safeGst = safeFinite(config.gstRatePercent, 0.0, 40.0)
         val calc = OrderCalculator.calculate(combinedItems, orderType, discountType, targetOrder.discountValue, config)
 
         val batch = db.batch()
         batch.update(
             ordersCol(uid).document(targetOrder.id),
             mapOf(
+                "status" to nextTargetOrderStatus,
                 "items" to combinedItems.map { it.toMap() },
                 "kotBatches" to combinedKots.map { it.toMap() },
+                "gstRateApplied" to safeGst,
                 "packingChargeApplied" to calc.packingCharge,
                 "serviceChargeApplied" to calc.serviceCharge,
                 "subtotal" to calc.subtotal,
@@ -678,14 +816,17 @@ class ChopalRepository(
             ordersCol(uid).document(sourceOrder.id),
             mapOf(
                 "status" to OrderStatus.CANCELLED.name,
-                "notes" to "Merged into ${targetTable.code} (#${targetOrder.orderNumber})",
+                "tableId" to "",
+                "tableCode" to "",
+                "notes" to "Merged into ${targetTable.code} (#${targetOrder.orderNumber})".take(300),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
         )
         batch.update(
             tablesCol(uid).document(targetTable.id),
             mapOf(
-                "guests" to (targetTable.guests + sourceTable.guests).coerceAtMost(60L),
+                "status" to nextTargetTableStatus,
+                "guests" to (targetTable.guests + sourceTable.guests).coerceIn(1L, 60L),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
         )
@@ -707,6 +848,7 @@ class ChopalRepository(
     suspend fun saveOrUpdateOrder(
         userId: String,
         existingOrderId: String?,
+        previousTableId: String = "",
         orderNumber: Long,
         orderType: OrderType,
         tableId: String,
@@ -722,10 +864,20 @@ class ChopalRepository(
         discountValue: Double,
         notes: String,
         config: RestaurantConfig,
-        incrementOrderSeq: Boolean
+        incrementOrderSeq: Boolean,
+        incrementKotSeq: Boolean = false
     ): Result<String> = runMutation(OperationType.WRITE, "restaurants/$userId/orders") {
         val uid = requireUserId()
-        val calc = OrderCalculator.calculate(items, orderType, discountType, discountValue, config)
+        check(uid == userId) { "Signed-in user mismatch" }
+        val safeGst = safeFinite(config.gstRatePercent, 0.0, 40.0)
+        val clampedDiscountVal = when (discountType) {
+            DiscountType.NONE -> 0.0
+            DiscountType.PERCENT -> safeFinite(discountValue, 0.0, 100.0)
+            DiscountType.FLAT -> safeFinite(discountValue, 0.0, 1000000.0)
+        }
+        val cappedItems = items.take(100)
+        val cappedKots = kotBatches.take(50)
+        val calc = OrderCalculator.calculate(cappedItems, orderType, discountType, clampedDiscountVal, config)
         val batch = db.batch()
         val orderRef = if (existingOrderId.isNullOrBlank()) {
             ordersCol(uid).document()
@@ -733,64 +885,59 @@ class ChopalRepository(
             ordersCol(uid).document(existingOrderId)
         }
 
+        val commonFields = mapOf(
+            "orderType" to orderType.name,
+            "status" to status.name,
+            "tableId" to if (orderType == OrderType.DINE_IN) tableId.take(128) else "",
+            "tableCode" to if (orderType == OrderType.DINE_IN) tableCode.take(20) else "",
+            "customerName" to customerName.trim().take(100),
+            "customerPhone" to customerPhone.trim().take(40),
+            "externalRef" to externalRef.trim().take(80),
+            "items" to cappedItems.map { it.toMap() },
+            "kotBatches" to cappedKots.map { it.toMap() },
+            "discountType" to discountType.name,
+            "discountValue" to clampedDiscountVal,
+            "gstRateApplied" to safeGst,
+            "packingChargeApplied" to calc.packingCharge,
+            "serviceChargeApplied" to calc.serviceCharge,
+            "subtotal" to calc.subtotal,
+            "discountAmount" to calc.discountAmount,
+            "taxableAmount" to calc.taxableAmount,
+            "cgstAmount" to calc.cgstAmount,
+            "sgstAmount" to calc.sgstAmount,
+            "roundOffAmount" to calc.roundOffAmount,
+            "grandTotal" to calc.grandTotal,
+            "notes" to notes.trim().take(300),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+
         if (existingOrderId.isNullOrBlank()) {
-            val payload = mapOf(
-                "orderNumber" to orderNumber,
-                "orderType" to orderType.name,
-                "status" to status.name,
-                "tableId" to tableId.take(128),
-                "tableCode" to tableCode.take(20),
-                "customerName" to customerName.trim().take(100),
-                "customerPhone" to customerPhone.trim().take(40),
-                "externalRef" to externalRef.trim().take(80),
-                "items" to items.take(100).map { it.toMap() },
-                "kotBatches" to kotBatches.take(50).map { it.toMap() },
-                "discountType" to discountType.name,
-                "discountValue" to discountValue.coerceIn(0.0, 1000000.0),
-                "packingChargeApplied" to calc.packingCharge,
-                "serviceChargeApplied" to calc.serviceCharge,
-                "subtotal" to calc.subtotal,
-                "discountAmount" to calc.discountAmount,
-                "taxableAmount" to calc.taxableAmount,
-                "cgstAmount" to calc.cgstAmount,
-                "sgstAmount" to calc.sgstAmount,
-                "roundOffAmount" to calc.roundOffAmount,
-                "grandTotal" to calc.grandTotal,
-                "notes" to notes.trim().take(300),
-                "billNumber" to "",
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
+            val payload = commonFields.toMutableMap().apply {
+                put("orderNumber", orderNumber.coerceIn(1L, 9999999L))
+                put("billNumber", "")
+                put("createdAt", FieldValue.serverTimestamp())
+            }
             batch.set(orderRef, payload)
         } else {
-            val payload = mapOf(
-                "orderType" to orderType.name,
-                "status" to status.name,
-                "tableId" to tableId.take(128),
-                "tableCode" to tableCode.take(20),
-                "customerName" to customerName.trim().take(100),
-                "customerPhone" to customerPhone.trim().take(40),
-                "externalRef" to externalRef.trim().take(80),
-                "items" to items.take(100).map { it.toMap() },
-                "kotBatches" to kotBatches.take(50).map { it.toMap() },
-                "discountType" to discountType.name,
-                "discountValue" to discountValue.coerceIn(0.0, 1000000.0),
-                "packingChargeApplied" to calc.packingCharge,
-                "serviceChargeApplied" to calc.serviceCharge,
-                "subtotal" to calc.subtotal,
-                "discountAmount" to calc.discountAmount,
-                "taxableAmount" to calc.taxableAmount,
-                "cgstAmount" to calc.cgstAmount,
-                "sgstAmount" to calc.sgstAmount,
-                "roundOffAmount" to calc.roundOffAmount,
-                "grandTotal" to calc.grandTotal,
-                "notes" to notes.trim().take(300),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            batch.update(orderRef, payload)
+            batch.update(orderRef, commonFields)
         }
 
-        if (orderType == OrderType.DINE_IN && tableId.isNotBlank()) {
+        val newTableId = if (orderType == OrderType.DINE_IN) tableId else ""
+        // Free old table when order switched away from DINE_IN or moved to a different table
+        if (previousTableId.isNotBlank() && previousTableId != newTableId) {
+            batch.update(
+                tablesCol(uid).document(previousTableId),
+                mapOf(
+                    "status" to TableStatus.AVAILABLE.name,
+                    "guests" to 0L,
+                    "activeOrderId" to "",
+                    "occupiedSinceMillis" to 0L,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+        }
+
+        if (newTableId.isNotBlank()) {
             val tableStatus = when (status) {
                 OrderStatus.BILLED -> TableStatus.BILLED.name
                 OrderStatus.SETTLED, OrderStatus.CANCELLED -> TableStatus.AVAILABLE.name
@@ -802,38 +949,26 @@ class ChopalRepository(
                 "activeOrderId" to if (tableStatus == TableStatus.AVAILABLE.name) "" else orderRef.id,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            if (existingOrderId.isNullOrBlank()) {
-                tblUpdates["occupiedSinceMillis"] = System.currentTimeMillis()
-            } else if (tableStatus == TableStatus.AVAILABLE.name) {
+            if (tableStatus == TableStatus.AVAILABLE.name) {
                 tblUpdates["occupiedSinceMillis"] = 0L
+            } else if (existingOrderId.isNullOrBlank() || previousTableId != newTableId) {
+                tblUpdates["occupiedSinceMillis"] = System.currentTimeMillis()
             }
-            batch.update(tablesCol(uid).document(tableId), tblUpdates)
+            batch.update(tablesCol(uid).document(newTableId), tblUpdates)
         }
 
-        if (incrementOrderSeq) {
-            batch.update(
-                restaurantDoc(uid),
-                mapOf(
-                    "nextOrderSeq" to FieldValue.increment(1L),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
+        if (incrementOrderSeq || incrementKotSeq) {
+            val seqUpdates = mutableMapOf<String, Any>(
+                "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (incrementOrderSeq) seqUpdates["nextOrderSeq"] = FieldValue.increment(1L)
+            if (incrementKotSeq) seqUpdates["nextKotSeq"] = FieldValue.increment(1L)
+            batch.update(restaurantDoc(uid), seqUpdates)
         }
 
         batch.commit().await()
         orderRef.id
     }
-
-    suspend fun advanceKotSequence(userId: String): Result<Unit> =
-        runMutation(OperationType.UPDATE, "restaurants/$userId") {
-            val uid = requireUserId()
-            restaurantDoc(uid).update(
-                mapOf(
-                    "nextKotSeq" to FieldValue.increment(1L),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-        }
 
     suspend fun updateOrderStatus(
         userId: String,
@@ -842,6 +977,12 @@ class ChopalRepository(
         tableId: String = ""
     ): Result<Unit> = runMutation(OperationType.UPDATE, "restaurants/$userId/orders/$orderId") {
         val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch" }
+        val orderSnap = ordersCol(uid).document(orderId).get().await()
+        val currentStatus = OrderStatus.fromRaw(orderSnap.getString("status"))
+        check(currentStatus != OrderStatus.SETTLED && currentStatus != OrderStatus.CANCELLED) {
+            "Closed orders cannot be updated."
+        }
         val batch = db.batch()
         batch.update(
             ordersCol(uid).document(orderId),
@@ -851,21 +992,24 @@ class ChopalRepository(
             )
         )
         if (tableId.isNotBlank()) {
-            val tblStatus = when (status) {
-                OrderStatus.BILLED -> TableStatus.BILLED.name
-                OrderStatus.CANCELLED, OrderStatus.SETTLED -> TableStatus.AVAILABLE.name
-                else -> TableStatus.OCCUPIED.name
+            val tblSnap = tablesCol(uid).document(tableId).get().await()
+            if (tblSnap.exists() && tblSnap.getString("activeOrderId") == orderId) {
+                val tblStatus = when (status) {
+                    OrderStatus.BILLED -> TableStatus.BILLED.name
+                    OrderStatus.CANCELLED, OrderStatus.SETTLED -> TableStatus.AVAILABLE.name
+                    else -> TableStatus.OCCUPIED.name
+                }
+                val map = mutableMapOf<String, Any>(
+                    "status" to tblStatus,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (tblStatus == TableStatus.AVAILABLE.name) {
+                    map["guests"] = 0L
+                    map["activeOrderId"] = ""
+                    map["occupiedSinceMillis"] = 0L
+                }
+                batch.update(tablesCol(uid).document(tableId), map)
             }
-            val map = mutableMapOf<String, Any>(
-                "status" to tblStatus,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (tblStatus == TableStatus.AVAILABLE.name) {
-                map["guests"] = 0L
-                map["activeOrderId"] = ""
-                map["occupiedSinceMillis"] = 0L
-            }
-            batch.update(tablesCol(uid).document(tableId), map)
         }
         batch.commit().await()
     }
@@ -882,7 +1026,15 @@ class ChopalRepository(
         cardPaid: Double
     ): Result<SettledBill> = runMutation(OperationType.WRITE, "restaurants/$userId/bills") {
         val uid = requireUserId()
-        val parsed = order.parsedItems()
+        check(uid == userId) { "Signed-in user mismatch" }
+        require(order.id.isNotBlank()) { "Order ID is missing." }
+        val orderStatus = OrderStatus.fromRaw(order.status)
+        check(orderStatus != OrderStatus.SETTLED && orderStatus != OrderStatus.CANCELLED) {
+            "This order is already settled or cancelled."
+        }
+
+        val parsed = order.parsedItems().take(100)
+        val itemCount = parsed.sumOf { it.quantity }.toLong().coerceIn(0L, 1000L)
         val summary = parsed.map {
             BillLineSummary(
                 name = it.name + if (it.portion == "Half") " (H)" else "",
@@ -891,58 +1043,67 @@ class ChopalRepository(
                 amount = it.lineTotal
             ).toMap()
         }
+        val safeCash = safeFinite(cashPaid, 0.0, 10000000.0)
+        val safeUpi = safeFinite(upiPaid, 0.0, 10000000.0)
+        val safeCard = safeFinite(cardPaid, 0.0, 10000000.0)
         val billRef = billsCol(uid).document()
         val batch = db.batch()
 
-        val billPayload = mapOf(
-            "billNumber" to billNumber,
+        val billPayload = mutableMapOf<String, Any>(
+            "billNumber" to billNumber.take(60),
             "orderId" to order.id,
-            "orderNumber" to order.orderNumber,
+            "orderNumber" to order.orderNumber.coerceIn(1L, 9999999L),
             "orderType" to order.orderType,
-            "tableCode" to order.tableCode,
-            "customerName" to order.customerName,
-            "customerPhone" to order.customerPhone,
-            "itemCount" to parsed.sumOf { it.quantity }.toLong(),
-            "itemsSummary" to summary.take(100),
-            "subtotal" to order.subtotal,
-            "discountAmount" to order.discountAmount,
-            "packingCharge" to order.packingChargeApplied,
-            "serviceCharge" to order.serviceChargeApplied,
-            "cgstAmount" to order.cgstAmount,
-            "sgstAmount" to order.sgstAmount,
-            "roundOffAmount" to order.roundOffAmount,
-            "grandTotal" to order.grandTotal,
+            "tableCode" to order.tableCode.take(20),
+            "customerName" to order.customerName.trim().take(100),
+            "customerPhone" to order.customerPhone.trim().take(40),
+            "itemCount" to itemCount,
+            "itemsSummary" to summary,
+            "subtotal" to safeFinite(order.subtotal, 0.0, 5000000.0),
+            "discountAmount" to safeFinite(order.discountAmount, 0.0, 5000000.0),
+            "packingCharge" to safeFinite(order.packingChargeApplied, 0.0, 50000.0),
+            "serviceCharge" to safeFinite(order.serviceChargeApplied, 0.0, 50000.0),
+            "cgstAmount" to safeFinite(order.cgstAmount, 0.0, 2000000.0),
+            "sgstAmount" to safeFinite(order.sgstAmount, 0.0, 2000000.0),
+            "roundOffAmount" to safeFinite(order.roundOffAmount, -10.0, 10.0),
+            "grandTotal" to safeFinite(order.grandTotal, 0.0, 10000000.0),
             "paymentMode" to paymentMode.name,
-            "cashPaid" to cashPaid.coerceAtLeast(0.0),
-            "upiPaid" to upiPaid.coerceAtLeast(0.0),
-            "cardPaid" to cardPaid.coerceAtLeast(0.0),
+            "cashPaid" to safeCash,
+            "upiPaid" to safeUpi,
+            "cardPaid" to safeCard,
             "status" to "PAID",
             "voidReason" to "",
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )
+        if (order.gstRateApplied >= 0.0) {
+            billPayload["gstRateApplied"] = safeFinite(order.gstRateApplied, 0.0, 40.0)
+        }
         batch.set(billRef, billPayload)
 
         batch.update(
             ordersCol(uid).document(order.id),
             mapOf(
                 "status" to OrderStatus.SETTLED.name,
-                "billNumber" to billNumber,
+                "billNumber" to billNumber.take(60),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
         )
 
         if (order.tableId.isNotBlank()) {
-            batch.update(
-                tablesCol(uid).document(order.tableId),
-                mapOf(
-                    "status" to TableStatus.AVAILABLE.name,
-                    "guests" to 0L,
-                    "activeOrderId" to "",
-                    "occupiedSinceMillis" to 0L,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val tblSnap = tablesCol(uid).document(order.tableId).get().await()
+            if (tblSnap.exists() && tblSnap.getString("activeOrderId") == order.id) {
+                batch.update(
+                    tablesCol(uid).document(order.tableId),
+                    mapOf(
+                        "status" to TableStatus.AVAILABLE.name,
+                        "guests" to 0L,
+                        "activeOrderId" to "",
+                        "occupiedSinceMillis" to 0L,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
+            }
         }
 
         batch.update(
@@ -964,10 +1125,11 @@ class ChopalRepository(
             tableCode = order.tableCode,
             customerName = order.customerName,
             customerPhone = order.customerPhone,
-            itemCount = parsed.sumOf { it.quantity }.toLong(),
+            itemCount = itemCount,
             itemsSummary = summary,
             subtotal = order.subtotal,
             discountAmount = order.discountAmount,
+            gstRateApplied = order.gstRateApplied,
             packingCharge = order.packingChargeApplied,
             serviceCharge = order.serviceChargeApplied,
             cgstAmount = order.cgstAmount,
@@ -975,9 +1137,9 @@ class ChopalRepository(
             roundOffAmount = order.roundOffAmount,
             grandTotal = order.grandTotal,
             paymentMode = paymentMode.name,
-            cashPaid = cashPaid,
-            upiPaid = upiPaid,
-            cardPaid = cardPaid,
+            cashPaid = safeCash,
+            upiPaid = safeUpi,
+            cardPaid = safeCard,
             status = "PAID"
         )
     }
@@ -985,6 +1147,8 @@ class ChopalRepository(
     suspend fun voidBill(userId: String, billId: String, reason: String): Result<Unit> =
         runMutation(OperationType.UPDATE, "restaurants/$userId/bills/$billId") {
             val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch" }
+            require(billId.isNotBlank()) { "Bill ID is required." }
             billsCol(uid).document(billId).update(
                 mapOf(
                     "status" to "VOID",

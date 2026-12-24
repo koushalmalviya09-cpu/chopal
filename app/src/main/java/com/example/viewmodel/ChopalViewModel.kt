@@ -26,7 +26,9 @@ import com.example.data.printer.FormattedTicket
 import com.example.data.printer.PairedPrinterDevice
 import com.example.data.printer.PrintResult
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.example.data.model.safeFinite
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +43,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 enum class AppDestination(val label: String) {
@@ -53,7 +56,9 @@ enum class AppDestination(val label: String) {
 
 data class CartState(
     val editingOrderId: String? = null,
+    val previousTableId: String = "",
     val orderNumber: Long? = null,
+    val existingBillNumber: String = "",
     val orderType: OrderType = OrderType.DINE_IN,
     val tableId: String = "",
     val tableCode: String = "",
@@ -172,15 +177,21 @@ class ChopalViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), true)
 
     val syncStatus: StateFlow<SyncStatus> = combine(
-        networkOnlineFlow,
-        tablesObserved,
-        ordersObserved,
-        billsObserved
-    ) { online, t, o, b ->
-        val metas = listOfNotNull(
-            (t as? UiState.Success)?.data?.meta,
-            (o as? UiState.Success)?.data?.meta,
-            (b as? UiState.Success)?.data?.meta
+        combine(networkOnlineFlow, configObserved, categoriesObserved) { online, c, cat ->
+            Triple(online, c, cat)
+        },
+        combine(menuObserved, tablesObserved, ordersObserved, billsObserved) { m, t, o, b ->
+            listOfNotNull(
+                (m as? UiState.Success)?.data?.meta,
+                (t as? UiState.Success)?.data?.meta,
+                (o as? UiState.Success)?.data?.meta,
+                (b as? UiState.Success)?.data?.meta
+            )
+        }
+    ) { (online, c, cat), metasA ->
+        val metas = metasA + listOfNotNull(
+            (c as? UiState.Success)?.data?.meta,
+            (cat as? UiState.Success)?.data?.meta
         )
         SyncStatus(
             isOnline = online,
@@ -265,9 +276,16 @@ class ChopalViewModel(
     }
 
     fun loadOrderIntoCart(order: RestaurantOrder) {
+        val status = OrderStatus.fromRaw(order.status)
+        if (status == OrderStatus.SETTLED || status == OrderStatus.CANCELLED) {
+            emitMessage("Closed orders cannot be edited.")
+            return
+        }
         _cart.value = CartState(
             editingOrderId = order.id,
+            previousTableId = order.tableId,
             orderNumber = order.orderNumber,
+            existingBillNumber = order.billNumber,
             orderType = OrderType.fromRaw(order.orderType),
             tableId = order.tableId,
             tableCode = order.tableCode,
@@ -312,7 +330,12 @@ class ChopalViewModel(
     }
 
     fun setCartDiscount(type: DiscountType, value: Double) {
-        _cart.update { it.copy(discountType = type, discountValue = value.coerceAtLeast(0.0)) }
+        val safeVal = when (type) {
+            DiscountType.NONE -> 0.0
+            DiscountType.PERCENT -> safeFinite(value, 0.0, 100.0)
+            DiscountType.FLAT -> safeFinite(value, 0.0, 1000000.0)
+        }
+        _cart.update { it.copy(discountType = type, discountValue = safeVal) }
     }
 
     fun addItemToCart(
@@ -321,48 +344,64 @@ class ChopalViewModel(
         modifiers: List<String> = emptyList(),
         note: String = ""
     ) {
-        val price = if (portion == "Half" && item.halfPrice > 0.0) item.halfPrice else item.price
+        if (!item.available) {
+            emitMessage("${item.name} is currently out of stock.")
+            return
+        }
+        val effectivePortion = if (portion == "Half" && item.halfPrice > 0.0) "Half" else "Full"
+        val price = if (effectivePortion == "Half") item.halfPrice else item.price
+        var limitHit = false
         _cart.update { state ->
             val cleanMods = modifiers.sorted()
             val cleanNote = note.trim()
             val existingIdx = state.items.indexOfFirst {
                 it.menuItemId == item.id &&
-                    it.portion == portion &&
+                    it.portion == effectivePortion &&
                     it.modifiers.sorted() == cleanMods &&
                     it.note.trim() == cleanNote
             }
             val updatedItems = if (existingIdx >= 0) {
                 state.items.mapIndexed { idx, line ->
-                    if (idx == existingIdx) line.copy(quantity = line.quantity + 1) else line
+                    if (idx == existingIdx) line.copy(quantity = (line.quantity + 1).coerceAtMost(999)) else line
                 }
             } else {
+                if (state.items.size >= 100) {
+                    limitHit = true
+                    return@update state
+                }
                 state.items + OrderLineItem(
-                    lineId = UUID.randomUUID().toString().take(8),
+                    lineId = UUID.randomUUID().toString(),
                     menuItemId = item.id,
                     name = item.name,
-                    unitPrice = price,
+                    unitPrice = safeFinite(price, 0.0, 100000.0),
                     quantity = 1,
                     sentToKitchenQty = 0,
                     veg = item.veg,
                     prepStation = item.prepStation,
-                    portion = portion,
+                    portion = effectivePortion,
                     modifiers = cleanMods,
                     note = cleanNote
                 )
             }
             state.copy(items = updatedItems)
         }
+        if (limitHit) {
+            emitMessage("Maximum 100 distinct items per order reached.")
+        }
     }
 
     fun incrementLine(lineId: String) {
         _cart.update { state ->
             state.copy(
-                items = state.items.map { if (it.lineId == lineId) it.copy(quantity = it.quantity + 1) else it }
+                items = state.items.map {
+                    if (it.lineId == lineId) it.copy(quantity = (it.quantity + 1).coerceAtMost(999)) else it
+                }
             )
         }
     }
 
     fun decrementLine(lineId: String) {
+        var blockedMessage: String? = null
         _cart.update { state ->
             val updated = state.items.mapNotNull { line ->
                 if (line.lineId != lineId) {
@@ -372,7 +411,7 @@ class ChopalViewModel(
                     val nextQty = line.quantity - 1
                     when {
                         nextQty < minQty -> {
-                            emitMessage("Already sent to kitchen. Void via order note or reduce unsent qty.")
+                            blockedMessage = "Already sent to kitchen. Note change in order note or reduce unsent qty."
                             line
                         }
                         nextQty <= 0 -> null
@@ -382,23 +421,27 @@ class ChopalViewModel(
             }
             state.copy(items = updated)
         }
+        blockedMessage?.let(::emitMessage)
     }
 
     fun removeUnsentLine(lineId: String) {
+        var blockedMessage: String? = null
         _cart.update { state ->
             val target = state.items.firstOrNull { it.lineId == lineId } ?: return@update state
             if (target.sentToKitchenQty > 0) {
-                emitMessage("Sent items stay on KOT history.")
+                blockedMessage = "Sent items stay on KOT history."
                 state
             } else {
                 state.copy(items = state.items.filterNot { it.lineId == lineId })
             }
         }
+        blockedMessage?.let(::emitMessage)
     }
 
     // --- KOT, Bill Preview & Printing ---
 
     fun sendKot(openPreviewAfter: Boolean = true) {
+        if (_isBusy.value) return
         val currentCart = _cart.value
         val cfg = config.value
         if (currentCart.items.isEmpty()) {
@@ -407,97 +450,104 @@ class ChopalViewModel(
         }
         val deltaLines = currentCart.items.filter { it.unsentQty > 0 }
         if (deltaLines.isEmpty()) {
-            emitMessage("All items already sent to kitchen. Tap Print Last KOT to reprint.")
+            emitMessage("All items already sent to kitchen. Open Orders to reprint KOT.")
+            return
+        }
+        if (currentCart.existingKotBatches.size >= 50) {
+            emitMessage("This order reached the 50 KOT batch limit. Settle it to start a new order.")
             return
         }
 
         viewModelScope.launch {
             _isBusy.value = true
-            val isNewOrder = currentCart.editingOrderId == null
-            val orderNo = currentCart.orderNumber ?: cfg.nextOrderSeq
-            val kotNo = cfg.nextKotSeq
+            try {
+                val isNewOrder = currentCart.editingOrderId == null
+                val orderNo = currentCart.orderNumber ?: cfg.nextOrderSeq
+                val kotNo = cfg.nextKotSeq
 
-            val newBatch = KotBatch(
-                kotNumber = kotNo,
-                printedAtMillis = System.currentTimeMillis(),
-                lines = deltaLines.map { "${it.unsentQty}x ${it.name}" + if (it.portion == "Half") " (H)" else "" }
-            )
-            val updatedItems = currentCart.items.map { it.copy(sentToKitchenQty = it.quantity) }
-            val updatedBatches = currentCart.existingKotBatches + newBatch
+                val newBatch = KotBatch(
+                    kotNumber = kotNo,
+                    printedAtMillis = System.currentTimeMillis(),
+                    lines = deltaLines.map { "${it.unsentQty}x ${it.name}" + if (it.portion == "Half") " (H)" else "" }
+                )
+                val updatedItems = currentCart.items.map { it.copy(sentToKitchenQty = it.quantity) }
+                val updatedBatches = (currentCart.existingKotBatches + newBatch).take(50)
 
-            val ticket = EscPosFormatter.formatKot(
-                kotNumber = kotNo,
-                orderNumber = orderNo,
-                orderType = currentCart.orderType,
-                tableCode = currentCart.tableCode,
-                customerName = currentCart.customerName,
-                externalRef = currentCart.externalRef,
-                deltaItems = deltaLines,
-                config = cfg
-            )
+                val ticket = EscPosFormatter.formatKot(
+                    kotNumber = kotNo,
+                    orderNumber = orderNo,
+                    orderType = currentCart.orderType,
+                    tableCode = currentCart.tableCode,
+                    customerName = currentCart.customerName,
+                    externalRef = currentCart.externalRef,
+                    deltaItems = deltaLines,
+                    config = cfg,
+                    orderNotes = currentCart.notes
+                )
 
-            val result = repository.saveOrUpdateOrder(
-                userId = currentUserId,
-                existingOrderId = currentCart.editingOrderId,
-                orderNumber = orderNo,
-                orderType = currentCart.orderType,
-                tableId = currentCart.tableId,
-                tableCode = currentCart.tableCode,
-                guests = currentCart.guests,
-                customerName = currentCart.customerName,
-                customerPhone = currentCart.customerPhone,
-                externalRef = currentCart.externalRef,
-                items = updatedItems,
-                kotBatches = updatedBatches,
-                status = OrderStatus.PREPARING,
-                discountType = currentCart.discountType,
-                discountValue = currentCart.discountValue,
-                notes = currentCart.notes,
-                config = cfg,
-                incrementOrderSeq = isNewOrder
-            )
+                val result = repository.saveOrUpdateOrder(
+                    userId = currentUserId,
+                    existingOrderId = currentCart.editingOrderId,
+                    previousTableId = currentCart.previousTableId,
+                    orderNumber = orderNo,
+                    orderType = currentCart.orderType,
+                    tableId = currentCart.tableId,
+                    tableCode = currentCart.tableCode,
+                    guests = currentCart.guests,
+                    customerName = currentCart.customerName,
+                    customerPhone = currentCart.customerPhone,
+                    externalRef = currentCart.externalRef,
+                    items = updatedItems,
+                    kotBatches = updatedBatches,
+                    status = OrderStatus.PREPARING,
+                    discountType = currentCart.discountType,
+                    discountValue = currentCart.discountValue,
+                    notes = currentCart.notes,
+                    config = cfg,
+                    incrementOrderSeq = isNewOrder,
+                    incrementKotSeq = true
+                )
 
-            result.onSuccess { savedOrderId ->
-                repository.advanceKotSequence(currentUserId)
-                _cart.update {
-                    it.copy(
-                        editingOrderId = savedOrderId,
-                        orderNumber = orderNo,
-                        items = updatedItems,
-                        existingKotBatches = updatedBatches
-                    )
+                result.onSuccess { savedOrderId ->
+                    val newTableId = if (currentCart.orderType == OrderType.DINE_IN) currentCart.tableId else ""
+                    _cart.update {
+                        it.copy(
+                            editingOrderId = savedOrderId,
+                            previousTableId = newTableId,
+                            orderNumber = orderNo,
+                            items = updatedItems,
+                            existingKotBatches = updatedBatches
+                        )
+                    }
+                    val printerAddr = kotPrinterAddress(cfg)
+                    val printOutcome = if (printerAddr.isNotBlank()) {
+                        printerManager.sendBytes(printerAddr, ticket.escPosBytes, cfg.printCopies.toInt(), "KOT #$kotNo")
+                    } else {
+                        PrintResult.NoPrinterSelected("KOT #$kotNo saved. Select a Bluetooth printer in Settings to auto-print.")
+                    }
+                    val statusNote = printResultMessage(printOutcome)
+                    emitMessage(statusNote)
+                    if (openPreviewAfter) {
+                        _ticketPreview.value = TicketPreviewData(
+                            title = "KOT #$kotNo",
+                            subtitle = if (currentCart.tableCode.isNotBlank()) "Table ${currentCart.tableCode} • Ord #$orderNo" else "${currentCart.orderType.label} • Ord #$orderNo",
+                            formatted = ticket,
+                            printerAddress = printerAddr,
+                            copies = cfg.printCopies.toInt(),
+                            statusNote = statusNote
+                        )
+                    }
+                }.onFailure {
+                    emitMessage("Could not save KOT: ${it.localizedMessage ?: "Retry"}")
                 }
-                val printerAddr = kotPrinterAddress(cfg)
-                val printOutcome = if (printerAddr.isNotBlank()) {
-                    printerManager.sendBytes(printerAddr, ticket.escPosBytes, cfg.printCopies.toInt(), "KOT #$kotNo")
-                } else {
-                    PrintResult.NoPrinterSelected("KOT #$kotNo saved. Select a Bluetooth printer in Settings to auto-print.")
-                }
-                val statusNote = when (printOutcome) {
-                    is PrintResult.Success -> printOutcome.message
-                    is PrintResult.NoPrinterSelected -> printOutcome.message
-                    is PrintResult.PermissionRequired -> printOutcome.message
-                    is PrintResult.Error -> printOutcome.message
-                }
-                emitMessage(statusNote)
-                if (openPreviewAfter) {
-                    _ticketPreview.value = TicketPreviewData(
-                        title = "KOT #$kotNo",
-                        subtitle = if (currentCart.tableCode.isNotBlank()) "Table ${currentCart.tableCode} • Ord #$orderNo" else "${currentCart.orderType.label} • Ord #$orderNo",
-                        formatted = ticket,
-                        printerAddress = printerAddr,
-                        copies = cfg.printCopies.toInt(),
-                        statusNote = statusNote
-                    )
-                }
-            }.onFailure {
-                emitMessage("Could not save KOT: ${it.localizedMessage ?: "Retry"}")
+            } finally {
+                _isBusy.value = false
             }
-            _isBusy.value = false
         }
     }
 
     fun generateBillPreviewFromCart() {
+        if (_isBusy.value) return
         val currentCart = _cart.value
         val cfg = config.value
         if (currentCart.items.isEmpty()) {
@@ -507,75 +557,91 @@ class ChopalViewModel(
 
         viewModelScope.launch {
             _isBusy.value = true
-            val isNewOrder = currentCart.editingOrderId == null
-            val orderNo = currentCart.orderNumber ?: cfg.nextOrderSeq
+            try {
+                val isNewOrder = currentCart.editingOrderId == null
+                val orderNo = currentCart.orderNumber ?: cfg.nextOrderSeq
 
-            val saveRes = repository.saveOrUpdateOrder(
-                userId = currentUserId,
-                existingOrderId = currentCart.editingOrderId,
-                orderNumber = orderNo,
-                orderType = currentCart.orderType,
-                tableId = currentCart.tableId,
-                tableCode = currentCart.tableCode,
-                guests = currentCart.guests,
-                customerName = currentCart.customerName,
-                customerPhone = currentCart.customerPhone,
-                externalRef = currentCart.externalRef,
-                items = currentCart.items,
-                kotBatches = currentCart.existingKotBatches,
-                status = OrderStatus.BILLED,
-                discountType = currentCart.discountType,
-                discountValue = currentCart.discountValue,
-                notes = currentCart.notes,
-                config = cfg,
-                incrementOrderSeq = isNewOrder
-            )
-
-            saveRes.onSuccess { savedId ->
-                _cart.update { it.copy(editingOrderId = savedId, orderNumber = orderNo) }
-                val calc = OrderCalculator.calculate(
-                    currentCart.items,
-                    currentCart.orderType,
-                    currentCart.discountType,
-                    currentCart.discountValue,
-                    cfg
-                )
-                val tempOrder = RestaurantOrder(
-                    id = savedId,
+                val saveRes = repository.saveOrUpdateOrder(
+                    userId = currentUserId,
+                    existingOrderId = currentCart.editingOrderId,
+                    previousTableId = currentCart.previousTableId,
                     orderNumber = orderNo,
-                    orderType = currentCart.orderType.name,
-                    status = OrderStatus.BILLED.name,
+                    orderType = currentCart.orderType,
                     tableId = currentCart.tableId,
                     tableCode = currentCart.tableCode,
+                    guests = currentCart.guests,
                     customerName = currentCart.customerName,
                     customerPhone = currentCart.customerPhone,
                     externalRef = currentCart.externalRef,
-                    items = currentCart.items.map { it.toMap() },
-                    discountType = currentCart.discountType.name,
+                    items = currentCart.items,
+                    kotBatches = currentCart.existingKotBatches,
+                    status = OrderStatus.BILLED,
+                    discountType = currentCart.discountType,
                     discountValue = currentCart.discountValue,
-                    packingChargeApplied = calc.packingCharge,
-                    serviceChargeApplied = calc.serviceCharge,
-                    subtotal = calc.subtotal,
-                    discountAmount = calc.discountAmount,
-                    taxableAmount = calc.taxableAmount,
-                    cgstAmount = calc.cgstAmount,
-                    sgstAmount = calc.sgstAmount,
-                    roundOffAmount = calc.roundOffAmount,
-                    grandTotal = calc.grandTotal,
-                    billNumber = "CH-${cfg.nextBillSeq}"
+                    notes = currentCart.notes,
+                    config = cfg,
+                    incrementOrderSeq = isNewOrder
                 )
-                val ticket = EscPosFormatter.formatBillFromOrder(tempOrder, cfg)
-                _ticketPreview.value = TicketPreviewData(
-                    title = "GST Bill Preview",
-                    subtitle = "Bill CH-${cfg.nextBillSeq} • Ord #$orderNo",
-                    formatted = ticket,
-                    printerAddress = billPrinterAddress(cfg),
-                    copies = cfg.printCopies.toInt()
-                )
-            }.onFailure {
-                emitMessage("Could not generate bill: ${it.localizedMessage ?: "Retry"}")
+
+                saveRes.onSuccess { savedId ->
+                    val newTableId = if (currentCart.orderType == OrderType.DINE_IN) currentCart.tableId else ""
+                    _cart.update {
+                        it.copy(
+                            editingOrderId = savedId,
+                            previousTableId = newTableId,
+                            orderNumber = orderNo
+                        )
+                    }
+                    val calc = OrderCalculator.calculate(
+                        currentCart.items,
+                        currentCart.orderType,
+                        currentCart.discountType,
+                        currentCart.discountValue,
+                        cfg
+                    )
+                    val displayBillNo = currentCart.existingBillNumber.ifBlank { "CH-${cfg.nextBillSeq}" }
+                    val tempOrder = RestaurantOrder(
+                        id = savedId,
+                        orderNumber = orderNo,
+                        orderType = currentCart.orderType.name,
+                        status = OrderStatus.BILLED.name,
+                        tableId = newTableId,
+                        tableCode = if (currentCart.orderType == OrderType.DINE_IN) currentCart.tableCode else "",
+                        customerName = currentCart.customerName,
+                        customerPhone = currentCart.customerPhone,
+                        externalRef = currentCart.externalRef,
+                        items = currentCart.items.map { it.toMap() },
+                        kotBatches = currentCart.existingKotBatches.map { it.toMap() },
+                        discountType = currentCart.discountType.name,
+                        discountValue = currentCart.discountValue,
+                        gstRateApplied = cfg.gstRatePercent,
+                        packingChargeApplied = calc.packingCharge,
+                        serviceChargeApplied = calc.serviceCharge,
+                        subtotal = calc.subtotal,
+                        discountAmount = calc.discountAmount,
+                        taxableAmount = calc.taxableAmount,
+                        cgstAmount = calc.cgstAmount,
+                        sgstAmount = calc.sgstAmount,
+                        roundOffAmount = calc.roundOffAmount,
+                        grandTotal = calc.grandTotal,
+                        notes = currentCart.notes,
+                        billNumber = displayBillNo,
+                        createdAt = orders.value.firstOrNull { it.id == savedId }?.createdAt
+                    )
+                    val ticket = EscPosFormatter.formatBillFromOrder(tempOrder, cfg)
+                    _ticketPreview.value = TicketPreviewData(
+                        title = "GST Bill Preview",
+                        subtitle = "Bill $displayBillNo • Ord #$orderNo",
+                        formatted = ticket,
+                        printerAddress = billPrinterAddress(cfg),
+                        copies = cfg.printCopies.toInt()
+                    )
+                }.onFailure {
+                    emitMessage("Could not generate bill: ${it.localizedMessage ?: "Retry"}")
+                }
+            } finally {
+                _isBusy.value = false
             }
-            _isBusy.value = false
         }
     }
 
@@ -608,11 +674,12 @@ class ChopalViewModel(
             externalRef = order.externalRef,
             deltaItems = order.parsedItems(),
             config = cfg,
-            isReprint = true
+            isReprint = true,
+            orderNotes = order.notes
         )
         _ticketPreview.value = TicketPreviewData(
-            title = "Reprint KOT #$kotNo",
-            subtitle = "Order #${order.orderNumber}",
+            title = "Full Order KOT (#$kotNo)",
+            subtitle = "Reprint • Order #${order.orderNumber}",
             formatted = ticket,
             printerAddress = kotPrinterAddress(cfg),
             copies = cfg.printCopies.toInt()
@@ -658,25 +725,31 @@ class ChopalViewModel(
     }
 
     fun printCurrentPreview() {
+        if (_isBusy.value) return
         val preview = _ticketPreview.value ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            val result = printerManager.sendBytes(
-                preview.printerAddress,
-                preview.formatted.escPosBytes,
-                preview.copies,
-                preview.title
-            )
-            val msg = when (result) {
-                is PrintResult.Success -> result.message
-                is PrintResult.NoPrinterSelected -> result.message
-                is PrintResult.PermissionRequired -> result.message
-                is PrintResult.Error -> result.message
+            try {
+                val result = printerManager.sendBytes(
+                    preview.printerAddress,
+                    preview.formatted.escPosBytes,
+                    preview.copies,
+                    preview.title
+                )
+                val msg = printResultMessage(result)
+                _ticketPreview.update { it?.copy(statusNote = msg) }
+                emitMessage(msg)
+            } finally {
+                _isBusy.value = false
             }
-            _ticketPreview.update { it?.copy(statusNote = msg) }
-            emitMessage(msg)
-            _isBusy.value = false
         }
+    }
+
+    private fun printResultMessage(result: PrintResult): String = when (result) {
+        is PrintResult.Success -> result.message
+        is PrintResult.NoPrinterSelected -> result.message
+        is PrintResult.PermissionRequired -> result.message
+        is PrintResult.Error -> result.message
     }
 
     fun testPrintKot() {
@@ -753,7 +826,7 @@ class ChopalViewModel(
 
     private fun kotPrinterAddress(cfg: RestaurantConfig): String =
         if (cfg.separatePrinters) cfg.kotPrinterAddress.ifBlank { cfg.billPrinterAddress }
-        else cfg.kotPrinterAddress.ifBlank { cfg.billPrinterAddress }
+        else cfg.billPrinterAddress.ifBlank { cfg.kotPrinterAddress }
 
     private fun billPrinterAddress(cfg: RestaurantConfig): String =
         cfg.billPrinterAddress.ifBlank { cfg.kotPrinterAddress }
@@ -766,6 +839,7 @@ class ChopalViewModel(
         upiPaid: Double,
         cardPaid: Double
     ) {
+        if (_isBusy.value) return
         val currentCart = _cart.value
         val cfg = config.value
         if (currentCart.items.isEmpty()) {
@@ -774,89 +848,114 @@ class ChopalViewModel(
         }
         viewModelScope.launch {
             _isBusy.value = true
-            val isNewOrder = currentCart.editingOrderId == null
-            val orderNo = currentCart.orderNumber ?: cfg.nextOrderSeq
+            try {
+                val isNewOrder = currentCart.editingOrderId == null
+                val orderNo = currentCart.orderNumber ?: cfg.nextOrderSeq
 
-            val savedIdRes = repository.saveOrUpdateOrder(
-                userId = currentUserId,
-                existingOrderId = currentCart.editingOrderId,
-                orderNumber = orderNo,
-                orderType = currentCart.orderType,
-                tableId = currentCart.tableId,
-                tableCode = currentCart.tableCode,
-                guests = currentCart.guests,
-                customerName = currentCart.customerName,
-                customerPhone = currentCart.customerPhone,
-                externalRef = currentCart.externalRef,
-                items = currentCart.items,
-                kotBatches = currentCart.existingKotBatches,
-                status = OrderStatus.BILLED,
-                discountType = currentCart.discountType,
-                discountValue = currentCart.discountValue,
-                notes = currentCart.notes,
-                config = cfg,
-                incrementOrderSeq = isNewOrder
-            )
-
-            savedIdRes.onSuccess { savedId ->
-                val calc = OrderCalculator.calculate(
-                    currentCart.items,
-                    currentCart.orderType,
-                    currentCart.discountType,
-                    currentCart.discountValue,
-                    cfg
-                )
-                val orderSnapshot = RestaurantOrder(
-                    id = savedId,
+                val savedIdRes = repository.saveOrUpdateOrder(
+                    userId = currentUserId,
+                    existingOrderId = currentCart.editingOrderId,
+                    previousTableId = currentCart.previousTableId,
                     orderNumber = orderNo,
-                    orderType = currentCart.orderType.name,
-                    status = OrderStatus.BILLED.name,
+                    orderType = currentCart.orderType,
                     tableId = currentCart.tableId,
                     tableCode = currentCart.tableCode,
+                    guests = currentCart.guests,
                     customerName = currentCart.customerName,
                     customerPhone = currentCart.customerPhone,
                     externalRef = currentCart.externalRef,
-                    items = currentCart.items.map { it.toMap() },
-                    discountType = currentCart.discountType.name,
+                    items = currentCart.items,
+                    kotBatches = currentCart.existingKotBatches,
+                    status = OrderStatus.BILLED,
+                    discountType = currentCart.discountType,
                     discountValue = currentCart.discountValue,
-                    packingChargeApplied = calc.packingCharge,
-                    serviceChargeApplied = calc.serviceCharge,
-                    subtotal = calc.subtotal,
-                    discountAmount = calc.discountAmount,
-                    taxableAmount = calc.taxableAmount,
-                    cgstAmount = calc.cgstAmount,
-                    sgstAmount = calc.sgstAmount,
-                    roundOffAmount = calc.roundOffAmount,
-                    grandTotal = calc.grandTotal
+                    notes = currentCart.notes,
+                    config = cfg,
+                    incrementOrderSeq = isNewOrder
                 )
-                val billNo = "CH-${cfg.nextBillSeq}"
-                val settleRes = repository.settleOrder(
-                    currentUserId, orderSnapshot, billNo, paymentMode, cashPaid, upiPaid, cardPaid
-                )
-                settleRes.onSuccess { bill ->
-                    _cart.value = CartState(orderType = OrderType.DINE_IN)
-                    val ticket = EscPosFormatter.formatSettledBill(bill, cfg)
-                    val printerAddr = billPrinterAddress(cfg)
-                    if (printerAddr.isNotBlank()) {
-                        printerManager.sendBytes(printerAddr, ticket.escPosBytes, cfg.printCopies.toInt(), bill.billNumber)
-                    }
-                    _ticketPreview.value = TicketPreviewData(
-                        title = "Settled • ${bill.billNumber}",
-                        subtitle = "Paid via ${paymentMode.label}",
-                        formatted = ticket,
-                        printerAddress = printerAddr,
-                        copies = cfg.printCopies.toInt(),
-                        statusNote = "Payment recorded & table freed"
+
+                savedIdRes.onSuccess { savedId ->
+                    val calc = OrderCalculator.calculate(
+                        currentCart.items,
+                        currentCart.orderType,
+                        currentCart.discountType,
+                        currentCart.discountValue,
+                        cfg
                     )
-                    emitMessage("Bill $billNo settled successfully!")
-                    _destination.value = AppDestination.TABLES
+                    val newTableId = if (currentCart.orderType == OrderType.DINE_IN) currentCart.tableId else ""
+                    val orderSnapshot = RestaurantOrder(
+                        id = savedId,
+                        orderNumber = orderNo,
+                        orderType = currentCart.orderType.name,
+                        status = OrderStatus.BILLED.name,
+                        tableId = newTableId,
+                        tableCode = if (currentCart.orderType == OrderType.DINE_IN) currentCart.tableCode else "",
+                        customerName = currentCart.customerName,
+                        customerPhone = currentCart.customerPhone,
+                        externalRef = currentCart.externalRef,
+                        items = currentCart.items.map { it.toMap() },
+                        discountType = currentCart.discountType.name,
+                        discountValue = currentCart.discountValue,
+                        gstRateApplied = cfg.gstRatePercent,
+                        packingChargeApplied = calc.packingCharge,
+                        serviceChargeApplied = calc.serviceCharge,
+                        subtotal = calc.subtotal,
+                        discountAmount = calc.discountAmount,
+                        taxableAmount = calc.taxableAmount,
+                        cgstAmount = calc.cgstAmount,
+                        sgstAmount = calc.sgstAmount,
+                        roundOffAmount = calc.roundOffAmount,
+                        grandTotal = calc.grandTotal
+                    )
+                    val finalCash = when (paymentMode) {
+                        PaymentMode.CASH -> calc.grandTotal
+                        PaymentMode.SPLIT -> safeFinite(cashPaid, 0.0, calc.grandTotal)
+                        else -> 0.0
+                    }
+                    val finalUpi = when (paymentMode) {
+                        PaymentMode.UPI -> calc.grandTotal
+                        PaymentMode.SPLIT -> safeFinite(upiPaid, 0.0, calc.grandTotal)
+                        else -> 0.0
+                    }
+                    val finalCard = when (paymentMode) {
+                        PaymentMode.CARD -> calc.grandTotal
+                        PaymentMode.SPLIT -> safeFinite(cardPaid, 0.0, calc.grandTotal)
+                        else -> 0.0
+                    }
+                    val billNo = "CH-${cfg.nextBillSeq}"
+                    val settleRes = repository.settleOrder(
+                        currentUserId, orderSnapshot, billNo, paymentMode, finalCash, finalUpi, finalCard
+                    )
+                    settleRes.onSuccess { bill ->
+                        _cart.value = CartState(orderType = OrderType.DINE_IN)
+                        val ticket = EscPosFormatter.formatSettledBill(bill, cfg)
+                        val printerAddr = billPrinterAddress(cfg)
+                        val printMsg = if (printerAddr.isNotBlank()) {
+                            printResultMessage(
+                                printerManager.sendBytes(printerAddr, ticket.escPosBytes, cfg.printCopies.toInt(), bill.billNumber)
+                            )
+                        } else {
+                            "Payment recorded & table freed. Select a printer in Settings to auto-print."
+                        }
+                        _ticketPreview.value = TicketPreviewData(
+                            title = "Settled • ${bill.billNumber}",
+                            subtitle = "Paid via ${paymentMode.label}",
+                            formatted = ticket,
+                            printerAddress = printerAddr,
+                            copies = cfg.printCopies.toInt(),
+                            statusNote = printMsg
+                        )
+                        emitMessage("Bill $billNo settled! $printMsg")
+                        _destination.value = AppDestination.TABLES
+                    }.onFailure {
+                        emitMessage("Settlement failed: ${it.localizedMessage ?: "Retry"}")
+                    }
                 }.onFailure {
-                    emitMessage("Settlement failed: ${it.localizedMessage ?: "Retry"}")
+                    emitMessage("Could not save order before settling.")
                 }
-            }.onFailure {
-                emitMessage("Could not save order before settling.")
+            } finally {
+                _isBusy.value = false
             }
-            _isBusy.value = false
         }
     }
 
@@ -867,26 +966,49 @@ class ChopalViewModel(
         upiPaid: Double,
         cardPaid: Double
     ) {
+        if (_isBusy.value) return
+        val status = OrderStatus.fromRaw(order.status)
+        if (status == OrderStatus.SETTLED || status == OrderStatus.CANCELLED) {
+            emitMessage("Order #${order.orderNumber} is already closed.")
+            return
+        }
         val cfg = config.value
         viewModelScope.launch {
             _isBusy.value = true
-            val billNo = "CH-${cfg.nextBillSeq}"
-            val res = repository.settleOrder(currentUserId, order, billNo, paymentMode, cashPaid, upiPaid, cardPaid)
-            res.onSuccess { bill ->
-                val ticket = EscPosFormatter.formatSettledBill(bill, cfg)
-                _ticketPreview.value = TicketPreviewData(
-                    title = "Settled • ${bill.billNumber}",
-                    subtitle = "Paid via ${paymentMode.label}",
-                    formatted = ticket,
-                    printerAddress = billPrinterAddress(cfg),
-                    copies = cfg.printCopies.toInt(),
-                    statusNote = "Order settled"
-                )
-                emitMessage("Bill $billNo settled!")
-            }.onFailure {
-                emitMessage("Settlement failed: ${it.localizedMessage ?: "Retry"}")
+            try {
+                val billNo = "CH-${cfg.nextBillSeq}"
+                val finalCash = if (paymentMode == PaymentMode.CASH) order.grandTotal else if (paymentMode == PaymentMode.SPLIT) cashPaid else 0.0
+                val finalUpi = if (paymentMode == PaymentMode.UPI) order.grandTotal else if (paymentMode == PaymentMode.SPLIT) upiPaid else 0.0
+                val finalCard = if (paymentMode == PaymentMode.CARD) order.grandTotal else if (paymentMode == PaymentMode.SPLIT) cardPaid else 0.0
+                val res = repository.settleOrder(currentUserId, order, billNo, paymentMode, finalCash, finalUpi, finalCard)
+                res.onSuccess { bill ->
+                    if (_cart.value.editingOrderId == order.id) {
+                        _cart.value = CartState(orderType = OrderType.DINE_IN)
+                    }
+                    val ticket = EscPosFormatter.formatSettledBill(bill, cfg)
+                    val printerAddr = billPrinterAddress(cfg)
+                    val printMsg = if (printerAddr.isNotBlank()) {
+                        printResultMessage(
+                            printerManager.sendBytes(printerAddr, ticket.escPosBytes, cfg.printCopies.toInt(), bill.billNumber)
+                        )
+                    } else {
+                        "Order settled. Select a printer in Settings to auto-print."
+                    }
+                    _ticketPreview.value = TicketPreviewData(
+                        title = "Settled • ${bill.billNumber}",
+                        subtitle = "Paid via ${paymentMode.label}",
+                        formatted = ticket,
+                        printerAddress = printerAddr,
+                        copies = cfg.printCopies.toInt(),
+                        statusNote = printMsg
+                    )
+                    emitMessage("Bill $billNo settled!")
+                }.onFailure {
+                    emitMessage("Settlement failed: ${it.localizedMessage ?: "Retry"}")
+                }
+            } finally {
+                _isBusy.value = false
             }
-            _isBusy.value = false
         }
     }
 
@@ -922,21 +1044,50 @@ class ChopalViewModel(
     fun transferTable(sourceTable: DiningTable, targetTable: DiningTable) {
         viewModelScope.launch {
             repository.transferTableOrder(currentUserId, sourceTable, targetTable)
-                .onSuccess { emitMessage("Moved order from ${sourceTable.code} to ${targetTable.code}") }
+                .onSuccess {
+                    if (_cart.value.editingOrderId == sourceTable.activeOrderId) {
+                        _cart.update {
+                            it.copy(
+                                previousTableId = targetTable.id,
+                                tableId = targetTable.id,
+                                tableCode = targetTable.code
+                            )
+                        }
+                    }
+                    emitMessage("Moved order from ${sourceTable.code} to ${targetTable.code}")
+                }
                 .onFailure { emitMessage("Transfer failed: ${it.localizedMessage ?: ""}") }
         }
     }
 
     fun mergeTables(sourceTable: DiningTable, targetTable: DiningTable) {
-        val srcOrder = orders.value.firstOrNull { it.id == sourceTable.activeOrderId }
-        val tgtOrder = orders.value.firstOrNull { it.id == targetTable.activeOrderId }
+        if (sourceTable.id == targetTable.id) {
+            emitMessage("Select a different table to merge.")
+            return
+        }
+        val srcOrder = orders.value.firstOrNull {
+            it.id == sourceTable.activeOrderId &&
+                it.status != OrderStatus.SETTLED.name &&
+                it.status != OrderStatus.CANCELLED.name
+        }
+        val tgtOrder = orders.value.firstOrNull {
+            it.id == targetTable.activeOrderId &&
+                it.status != OrderStatus.SETTLED.name &&
+                it.status != OrderStatus.CANCELLED.name
+        }
         if (srcOrder == null || tgtOrder == null) {
             emitMessage("Both tables need active orders to merge.")
             return
         }
         viewModelScope.launch {
             repository.mergeTableOrders(currentUserId, sourceTable, targetTable, srcOrder, tgtOrder, config.value)
-                .onSuccess { emitMessage("Merged ${sourceTable.code} into ${targetTable.code}") }
+                .onSuccess {
+                    val openId = _cart.value.editingOrderId
+                    if (openId == srcOrder.id || openId == tgtOrder.id) {
+                        _cart.value = CartState(orderType = OrderType.DINE_IN)
+                    }
+                    emitMessage("Merged ${sourceTable.code} into ${targetTable.code}")
+                }
                 .onFailure { emitMessage("Merge failed: ${it.localizedMessage ?: ""}") }
         }
     }
@@ -995,6 +1146,9 @@ class ChopalViewModel(
                 .onSuccess {
                     emitMessage(if (!item.available) "${item.name} back in stock" else "${item.name} marked out of stock")
                 }
+                .onFailure {
+                    emitMessage("Could not update stock: ${it.localizedMessage ?: "Retry"}")
+                }
         }
     }
 
@@ -1007,12 +1161,16 @@ class ChopalViewModel(
     }
 
     fun reseedDefaultMenu() {
+        if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.reseedDefaultMenu(currentUserId)
-                .onSuccess { emitMessage("Default Chopal North Indian menu restored!") }
-                .onFailure { emitMessage("Restore failed: ${it.localizedMessage ?: ""}") }
-            _isBusy.value = false
+            try {
+                repository.reseedDefaultMenu(currentUserId)
+                    .onSuccess { emitMessage("Default Chopal North Indian menu restored!") }
+                    .onFailure { emitMessage("Restore failed: ${it.localizedMessage ?: ""}") }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
@@ -1038,17 +1196,21 @@ class ChopalViewModel(
     fun hasBluetoothPermission(): Boolean = printerManager.hasBluetoothPermission()
 
     fun refreshPairedPrinters() {
-        val result = printerManager.listPairedDevices()
-        result.onSuccess { devices ->
-            _pairedPrinters.value = devices
-            _printerStatusMessage.value = if (devices.isEmpty()) {
-                "No paired Bluetooth printers found. Pair your printer in Android Bluetooth settings."
-            } else {
-                "Found ${devices.size} paired Bluetooth device(s)."
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                printerManager.listPairedDevices()
             }
-        }.onFailure { err ->
-            _pairedPrinters.value = emptyList()
-            _printerStatusMessage.value = err.message ?: "Bluetooth unavailable"
+            result.onSuccess { devices ->
+                _pairedPrinters.value = devices
+                _printerStatusMessage.value = if (devices.isEmpty()) {
+                    "No paired Bluetooth printers found. Pair your printer in Android Bluetooth settings."
+                } else {
+                    "Found ${devices.size} paired Bluetooth device(s)."
+                }
+            }.onFailure { err ->
+                _pairedPrinters.value = emptyList()
+                _printerStatusMessage.value = err.message ?: "Bluetooth unavailable"
+            }
         }
     }
 }

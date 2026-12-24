@@ -49,6 +49,9 @@ import com.example.data.model.MenuItem
 import com.example.data.model.PaymentMode
 import com.example.data.model.RestaurantConfig
 import com.example.data.model.formatMoney
+import com.example.data.model.sanitizeDecimalInput
+import java.util.Locale
+import kotlin.math.abs
 import com.example.ui.theme.CharcoalCard
 import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.InkSecondary
@@ -63,9 +66,9 @@ fun CustomizeDishDialog(
     onAdd: (portion: String, modifiers: List<String>, note: String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var portion by remember { mutableStateOf("Full") }
-    val selectedMods = remember { mutableStateListOf<String>() }
-    var note by remember { mutableStateOf("") }
+    var portion by remember(item.id) { mutableStateOf("Full") }
+    val selectedMods = remember(item.id) { mutableStateListOf<String>() }
+    var note by remember(item.id) { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -156,8 +159,12 @@ fun DiscountDialog(
     onApply: (DiscountType, Double) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var type by remember { mutableStateOf(if (currentType == DiscountType.NONE) DiscountType.PERCENT else currentType) }
-    var textValue by remember { mutableStateOf(if (currentValue > 0.0) currentValue.toString().removeSuffix(".0") else "") }
+    var type by remember(currentType, currentValue) { mutableStateOf(if (currentType == DiscountType.NONE) DiscountType.PERCENT else currentType) }
+    var textValue by remember(currentType, currentValue) {
+        mutableStateOf(if (currentValue > 0.0) currentValue.toString().removeSuffix(".0") else "")
+    }
+    val parsedValue = textValue.toDoubleOrNull() ?: 0.0
+    val percentOutOfRange = type == DiscountType.PERCENT && parsedValue > 100.0
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -198,10 +205,14 @@ fun DiscountDialog(
 
                 OutlinedTextField(
                     value = textValue,
-                    onValueChange = { raw -> textValue = raw.filter { it.isDigit() || it == '.' } },
+                    onValueChange = { raw -> textValue = sanitizeDecimalInput(raw) },
                     label = {
                         Text(if (type == DiscountType.PERCENT) "Discount %" else "Discount (${config.currencySymbol})")
                     },
+                    isError = percentOutOfRange,
+                    supportingText = if (percentOutOfRange) {
+                        { Text("Percentage discount cannot exceed 100%") }
+                    } else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -209,12 +220,15 @@ fun DiscountDialog(
             }
         },
         confirmButton = {
-            Button(onClick = {
-                val parsed = textValue.toDoubleOrNull() ?: 0.0
-                if (parsed <= 0.0) onApply(DiscountType.NONE, 0.0)
-                else onApply(type, parsed)
-                onDismiss()
-            }) {
+            Button(
+                enabled = !percentOutOfRange,
+                onClick = {
+                    val parsed = textValue.toDoubleOrNull() ?: 0.0
+                    if (parsed <= 0.0) onApply(DiscountType.NONE, 0.0)
+                    else onApply(type, parsed)
+                    onDismiss()
+                }
+            ) {
                 Text("Apply")
             }
         },
@@ -240,10 +254,10 @@ fun CustomerDetailsDialog(
     onSave: (String, String, String, String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var cName by remember { mutableStateOf(name) }
-    var cPhone by remember { mutableStateOf(phone) }
-    var cRef by remember { mutableStateOf(externalRef) }
-    var cNotes by remember { mutableStateOf(notes) }
+    var cName by remember(name, phone, externalRef, notes) { mutableStateOf(name) }
+    var cPhone by remember(name, phone, externalRef, notes) { mutableStateOf(phone) }
+    var cRef by remember(name, phone, externalRef, notes) { mutableStateOf(externalRef) }
+    var cNotes by remember(name, phone, externalRef, notes) { mutableStateOf(notes) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -285,7 +299,7 @@ fun CustomerDetailsDialog(
         },
         confirmButton = {
             Button(onClick = {
-                onSave(cName, cPhone, cRef, cNotes)
+                onSave(cName.trim(), cPhone.trim(), cRef.trim(), cNotes.trim())
                 onDismiss()
             }) { Text("Save") }
         },
@@ -312,16 +326,19 @@ fun SettlePaymentDialog(
             if (isEmpty()) add(PaymentMode.CASH)
         }
     }
-    var selectedMode by remember { mutableStateOf(modes.first()) }
-    var cashStr by remember { mutableStateOf(grandTotal.toString()) }
-    var upiStr by remember { mutableStateOf("0") }
-    var cardStr by remember { mutableStateOf("0") }
+    val formattedTotal = remember(grandTotal) {
+        String.format(Locale.US, "%.2f", grandTotal.coerceAtLeast(0.0)).removeSuffix(".00")
+    }
+    var selectedMode by remember(grandTotal, modes) { mutableStateOf(modes.first()) }
+    var cashStr by remember(grandTotal) { mutableStateOf(formattedTotal) }
+    var upiStr by remember(grandTotal) { mutableStateOf("0") }
+    var cardStr by remember(grandTotal) { mutableStateOf("0") }
 
-    val cashVal = cashStr.toDoubleOrNull() ?: 0.0
-    val upiVal = upiStr.toDoubleOrNull() ?: 0.0
-    val cardVal = cardStr.toDoubleOrNull() ?: 0.0
+    val cashVal = (cashStr.toDoubleOrNull() ?: 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+    val upiVal = (upiStr.toDoubleOrNull() ?: 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+    val cardVal = (cardStr.toDoubleOrNull() ?: 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
     val splitTotal = cashVal + upiVal + cardVal
-    val splitBalanced = kotlin.math.abs(splitTotal - grandTotal) < 0.01
+    val splitBalanced = grandTotal >= 0.0 && abs(splitTotal - grandTotal) < 0.01
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -350,9 +367,9 @@ fun SettlePaymentDialog(
                             onClick = {
                                 selectedMode = mode
                                 if (mode == PaymentMode.SPLIT) {
-                                    val half = (grandTotal / 2.0)
-                                    cashStr = String.format("%.2f", half)
-                                    upiStr = String.format("%.2f", grandTotal - half)
+                                    val half = grandTotal / 2.0
+                                    cashStr = String.format(Locale.US, "%.2f", half)
+                                    upiStr = String.format(Locale.US, "%.2f", grandTotal - half)
                                     cardStr = "0"
                                 }
                             },
@@ -366,11 +383,12 @@ fun SettlePaymentDialog(
                 }
 
                 if (selectedMode == PaymentMode.CASH) {
-                    var tendered by remember { mutableStateOf(grandTotal.toLong().toString()) }
-                    val change = ((tendered.toDoubleOrNull() ?: 0.0) - grandTotal).coerceAtLeast(0.0)
+                    var tendered by remember(grandTotal) { mutableStateOf(formattedTotal) }
+                    val tenderedVal = (tendered.toDoubleOrNull() ?: 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+                    val change = (tenderedVal - grandTotal).coerceAtLeast(0.0)
                     OutlinedTextField(
                         value = tendered,
-                        onValueChange = { tendered = it.filter { c -> c.isDigit() || c == '.' } },
+                        onValueChange = { tendered = sanitizeDecimalInput(it) },
                         label = { Text("Cash Received (${config.currencySymbol})") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
@@ -388,7 +406,7 @@ fun SettlePaymentDialog(
                 if (selectedMode == PaymentMode.SPLIT) {
                     OutlinedTextField(
                         value = cashStr,
-                        onValueChange = { cashStr = it.filter { c -> c.isDigit() || c == '.' } },
+                        onValueChange = { cashStr = sanitizeDecimalInput(it) },
                         label = { Text("Cash (${config.currencySymbol})") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
@@ -396,7 +414,7 @@ fun SettlePaymentDialog(
                     )
                     OutlinedTextField(
                         value = upiStr,
-                        onValueChange = { upiStr = it.filter { c -> c.isDigit() || c == '.' } },
+                        onValueChange = { upiStr = sanitizeDecimalInput(it) },
                         label = { Text("UPI (${config.currencySymbol})") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
@@ -404,7 +422,7 @@ fun SettlePaymentDialog(
                     )
                     OutlinedTextField(
                         value = cardStr,
-                        onValueChange = { cardStr = it.filter { c -> c.isDigit() || c == '.' } },
+                        onValueChange = { cardStr = sanitizeDecimalInput(it) },
                         label = { Text("Card (${config.currencySymbol})") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,

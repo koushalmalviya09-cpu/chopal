@@ -175,6 +175,7 @@ private fun ChopalAuthenticatedShell(
 
     LaunchedEffect(vm) {
         vm.messages.collect { msg ->
+            snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(msg)
         }
     }

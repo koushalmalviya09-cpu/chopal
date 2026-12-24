@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,11 +44,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,6 +69,7 @@ import com.example.data.model.SettledBill
 import com.example.data.model.TableStatus
 import com.example.data.model.formatElapsedTime
 import com.example.data.model.formatMoney
+import com.example.data.model.isSameLocalDay
 import com.example.ui.components.StatusBadge
 import com.example.ui.theme.CharcoalCard
 import com.example.ui.theme.CharcoalElevated
@@ -99,6 +104,20 @@ fun TablesScreen(
     var actionSheetTable by remember { mutableStateOf<DiningTable?>(null) }
     var transferSourceTable by remember { mutableStateOf<DiningTable?>(null) }
     var mergeSourceTable by remember { mutableStateOf<DiningTable?>(null) }
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(zones) {
+        if (selectedZone !in zones) {
+            selectedZone = "All"
+        }
+    }
 
     val filteredTables = remember(tables, selectedZone) {
         if (selectedZone == "All") tables else tables.filter { it.zone == selectedZone }
@@ -107,10 +126,9 @@ fun TablesScreen(
     val occupiedCount = tables.count { it.status == TableStatus.OCCUPIED.name }
     val billedCount = tables.count { it.status == TableStatus.BILLED.name }
     val availableCount = tables.count { it.status == TableStatus.AVAILABLE.name }
-    val todaySales = remember(bills) {
-        val nowDay = System.currentTimeMillis() / 86_400_000L
+    val todaySales = remember(bills, nowMillis) {
         bills.filter {
-            it.status == "PAID" && ((it.createdAt?.toDate()?.time ?: System.currentTimeMillis()) / 86_400_000L) == nowDay
+            it.status == "PAID" && isSameLocalDay(it.createdAt?.toDate()?.time ?: nowMillis, nowMillis)
         }.sumOf { it.grandTotal }
     }
 
@@ -231,6 +249,7 @@ fun TablesScreen(
                         table = table,
                         activeOrder = activeOrder,
                         currency = config.currencySymbol,
+                        nowMillis = nowMillis,
                         onTap = {
                             if (table.status == TableStatus.AVAILABLE.name || table.status == TableStatus.RESERVED.name) {
                                 guestPromptTable = table
@@ -310,7 +329,11 @@ fun TablesScreen(
 
     // Table Management Action Sheet
     actionSheetTable?.let { tbl ->
-        val activeOrder = orders.firstOrNull { it.id == tbl.activeOrderId }
+        val activeOrder = orders.firstOrNull {
+            it.id == tbl.activeOrderId &&
+                it.status != OrderStatus.SETTLED.name &&
+                it.status != OrderStatus.CANCELLED.name
+        }
         AlertDialog(
             onDismissRequest = { actionSheetTable = null },
             containerColor = CharcoalCard,
@@ -413,8 +436,15 @@ fun TablesScreen(
 
     // Merge Table Picker
     mergeSourceTable?.let { src ->
-        val occupiedTargets = tables.filter {
-            it.id != src.id && it.activeOrderId.isNotBlank() && it.status != TableStatus.AVAILABLE.name
+        val occupiedTargets = tables.filter { tbl ->
+            tbl.id != src.id &&
+                tbl.activeOrderId.isNotBlank() &&
+                tbl.status != TableStatus.AVAILABLE.name &&
+                orders.any {
+                    it.id == tbl.activeOrderId &&
+                        it.status != OrderStatus.SETTLED.name &&
+                        it.status != OrderStatus.CANCELLED.name
+                }
         }
         AlertDialog(
             onDismissRequest = { mergeSourceTable = null },
@@ -477,6 +507,7 @@ private fun TableCard(
     table: DiningTable,
     activeOrder: RestaurantOrder?,
     currency: String,
+    nowMillis: Long,
     onTap: () -> Unit,
     onManage: () -> Unit
 ) {
@@ -546,7 +577,7 @@ private fun TableCard(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.Schedule, contentDescription = "Duration", tint = InkSecondary, modifier = Modifier.size(13.dp))
                         Spacer(Modifier.width(3.dp))
-                        Text(formatElapsedTime(table.occupiedSinceMillis), style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                        Text(formatElapsedTime(table.occupiedSinceMillis, nowMillis), style = MaterialTheme.typography.labelSmall, color = InkSecondary)
                     }
                 }
             } else {
@@ -563,8 +594,7 @@ private fun TableCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .height(40.dp)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(CharcoalElevated)
                     .clickable(onClick = onManage)

@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.RestaurantMenu
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.TableRestaurant
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -81,6 +83,8 @@ import com.example.data.model.MenuItem
 import com.example.data.model.RestaurantConfig
 import com.example.data.model.SyncStatus
 import com.example.data.model.formatMoney
+import com.example.data.model.normalizeWebUrl
+import com.example.data.model.sanitizeDecimalInput
 import com.example.data.printer.PairedPrinterDevice
 import com.example.ui.components.VegNonVegDot
 import com.example.ui.theme.CharcoalCard
@@ -127,11 +131,17 @@ fun SettingsScreen(
     var showNewDish by remember { mutableStateOf(false) }
     var editingTable by remember { mutableStateOf<DiningTable?>(null) }
     var showNewTable by remember { mutableStateOf(false) }
+    var showReseedConfirm by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        onRefreshPrinters()
+    ) { results ->
+        val allGranted = results.values.all { it }
+        if (allGranted) {
+            onRefreshPrinters()
+        } else {
+            Toast.makeText(context, "Bluetooth permission is required to load paired printers", Toast.LENGTH_LONG).show()
+        }
     }
 
     LazyColumn(
@@ -180,7 +190,10 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
-                                if (websiteUrl.isNotBlank()) clipboard.setText(AnnotatedString(websiteUrl))
+                                if (websiteUrl.isNotBlank()) {
+                                    clipboard.setText(AnnotatedString(websiteUrl.trim()))
+                                    Toast.makeText(context, "Website URL copied", Toast.LENGTH_SHORT).show()
+                                }
                             },
                             modifier = Modifier.weight(1f).height(48.dp)
                         ) {
@@ -190,9 +203,14 @@ fun SettingsScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                if (websiteUrl.isNotBlank()) {
-                                    val full = if (websiteUrl.startsWith("http")) websiteUrl else "https://$websiteUrl"
+                                val full = normalizeWebUrl(websiteUrl)
+                                if (full == null) {
+                                    Toast.makeText(context, "Enter a valid website URL (e.g., chopalrestaurant.com)", Toast.LENGTH_SHORT).show()
+                                } else {
                                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(full))) }
+                                        .onFailure {
+                                            Toast.makeText(context, "No browser found to open URL", Toast.LENGTH_SHORT).show()
+                                        }
                                 }
                             },
                             modifier = Modifier.weight(1f).height(48.dp)
@@ -259,7 +277,7 @@ fun SettingsScreen(
                         OutlinedTextField(currency, { currency = it.take(4) }, label = { Text("Currency") }, singleLine = true, modifier = Modifier.weight(0.7f))
                         OutlinedTextField(
                             gstRate,
-                            { gstRate = it.filter { c -> c.isDigit() || c == '.' } },
+                            { gstRate = sanitizeDecimalInput(it) },
                             label = { Text("GST % (Total)") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             singleLine = true,
@@ -269,7 +287,7 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             serviceChg,
-                            { serviceChg = it.filter { c -> c.isDigit() || c == '.' } },
+                            { serviceChg = sanitizeDecimalInput(it) },
                             label = { Text("Service Chg %") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             singleLine = true,
@@ -277,7 +295,7 @@ fun SettingsScreen(
                         )
                         OutlinedTextField(
                             packingChg,
-                            { packingChg = it.filter { c -> c.isDigit() || c == '.' } },
+                            { packingChg = sanitizeDecimalInput(it) },
                             label = { Text("Parcel Fee ($currency)") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             singleLine = true,
@@ -300,11 +318,15 @@ fun SettingsScreen(
                     SettingSwitchRow("Accept Card", acceptCard) { acceptCard = it }
                     Button(
                         onClick = {
+                            if (!acceptCash && !acceptUpi && !acceptCard) {
+                                Toast.makeText(context, "Keep at least one payment mode enabled", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
                             val presets = presetsStr.split(",").mapNotNull { it.trim().toLongOrNull() }.filter { it in 1..100 }.take(10)
                             onUpdateConfig(
                                 mapOf(
-                                    "currencySymbol" to currency.ifBlank { "₹" },
-                                    "gstRatePercent" to (gstRate.toDoubleOrNull() ?: 5.0).coerceIn(0.0, 40.0),
+                                    "currencySymbol" to currency.trim().ifBlank { "₹" },
+                                    "gstRatePercent" to (gstRate.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 40.0),
                                     "gstInclusive" to gstInclusive,
                                     "serviceChargePercent" to (serviceChg.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 30.0),
                                     "packingCharge" to (packingChg.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 5000.0),
@@ -348,6 +370,24 @@ fun SettingsScreen(
                             Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Load Paired")
+                        }
+                        if (config.kotPrinterAddress.isNotBlank() || config.billPrinterAddress.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    onUpdateConfig(
+                                        mapOf(
+                                            "kotPrinterName" to "",
+                                            "kotPrinterAddress" to "",
+                                            "billPrinterName" to "",
+                                            "billPrinterAddress" to ""
+                                        ),
+                                        "Saved printer cleared"
+                                    )
+                                },
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text("Clear")
+                            }
                         }
                     }
 
@@ -503,7 +543,14 @@ fun SettingsScreen(
                             FilterChip(
                                 selected = false,
                                 onClick = { editingCategory = cat },
-                                label = { Text("${cat.name} ✎") }
+                                label = { Text(cat.name) },
+                                trailingIcon = {
+                                    Icon(
+                                        Icons.Rounded.Edit,
+                                        contentDescription = "Edit ${cat.name}",
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
                             )
                         }
                     }
@@ -542,7 +589,7 @@ fun SettingsScreen(
                     }
 
                     OutlinedButton(
-                        onClick = onReseedMenu,
+                        onClick = { showReseedConfirm = true },
                         modifier = Modifier.fillMaxWidth().height(48.dp)
                     ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -606,7 +653,10 @@ fun SettingsScreen(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Accent Highlight", style = MaterialTheme.typography.labelLarge, color = InkPrimary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         AccentSwatch("AMBER", "Saffron", SaffronAmber, config.accentKey == "AMBER") {
                             onUpdateConfig(mapOf("accentKey" to "AMBER"), "Accent: Saffron Amber")
                         }
@@ -704,6 +754,30 @@ fun SettingsScreen(
             onDismiss = {
                 showNewTable = false
                 editingTable = null
+            }
+        )
+    }
+
+    if (showReseedConfirm) {
+        AlertDialog(
+            onDismissRequest = { showReseedConfirm = false },
+            containerColor = CharcoalCard,
+            title = { Text("Restore Default Menu?", color = InkPrimary) },
+            text = {
+                Text(
+                    "Default North Indian categories and dishes will be restored, overwriting matching default dish names and prices. Custom dishes you added will be kept.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkSecondary
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showReseedConfirm = false
+                    onReseedMenu()
+                }) { Text("Restore") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReseedConfirm = false }) { Text("Cancel") }
             }
         )
     }

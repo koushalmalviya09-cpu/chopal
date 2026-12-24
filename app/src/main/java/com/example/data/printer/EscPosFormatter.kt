@@ -9,6 +9,8 @@ import com.example.data.model.SettledBill
 import com.example.data.model.formatMoney
 import java.io.ByteArrayOutputStream
 import java.nio.charset.Charset
+import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -16,44 +18,83 @@ import java.util.Locale
 data class FormattedTicket(
     val previewText: String,
     val escPosBytes: ByteArray
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FormattedTicket) return false
+        return previewText == other.previewText && escPosBytes.contentEquals(other.escPosBytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = previewText.hashCode()
+        result = 31 * result + escPosBytes.contentHashCode()
+        return result
+    }
+}
 
 object EscPosFormatter {
-    private val dateTimeFormat = SimpleDateFormat("dd MMM yyyy  hh:mm a", Locale.getDefault())
-    private val timeOnlyFormat = SimpleDateFormat("hh:mm a", Locale.getDefault())
+    private fun dateTimeFormat() = SimpleDateFormat("dd MMM yyyy  hh:mm a", Locale.US)
+    private fun timeOnlyFormat() = SimpleDateFormat("hh:mm a", Locale.US)
 
     private fun charsPerLine(config: RestaurantConfig): Int =
         if (config.paperWidthMm >= 80L) 48 else 32
 
     private fun sanitize(text: String, currencySymbol: String): String {
-        // Standard thermal ESC/POS printers often lack the ₹ glyph in CP437; render "Rs." in raw bytes while preview uses ₹
-        return text.replace(currencySymbol, if (currencySymbol == "₹") "Rs." else currencySymbol)
+        val sym = currencySymbol.trim()
+        var result = text
+        if (sym == "₹") {
+            result = result.replace("₹", "Rs.")
+        }
+        return result
+            .replace("₹", "Rs.")
+            .replace("€", "EUR ")
+            .replace("£", "GBP ")
+            .replace("¥", "JPY ")
             .replace("•", "-")
             .replace("—", "-")
             .replace("–", "-")
             .replace("×", "x")
+            .replace("’", "'")
+            .replace("‘", "'")
+            .replace("“", "\"")
+            .replace("”", "\"")
+            .replace("…", "...")
+            .map { if (it.code in 32..126 || it == '\n' || it == '\t') it else ' ' }
+            .joinToString("")
     }
 
     private fun padLine(left: String, right: String, width: Int): String {
-        val maxLeft = (width - right.length - 1).coerceAtLeast(1)
+        if (right.length >= width) return right.take(width)
+        val maxLeft = (width - right.length - 1).coerceAtLeast(0)
+        if (maxLeft == 0) return right.take(width)
         val trimmedLeft = if (left.length > maxLeft) left.take(maxLeft) else left
         val spaces = (width - trimmedLeft.length - right.length).coerceAtLeast(1)
         return trimmedLeft + " ".repeat(spaces) + right
     }
 
     private fun centerText(text: String, width: Int): String {
-        if (text.length >= width) return text.take(width)
-        val leftPad = (width - text.length) / 2
-        return " ".repeat(leftPad) + text
+        val trimmed = text.trim()
+        if (trimmed.length >= width) return trimmed.take(width)
+        val leftPad = (width - trimmed.length) / 2
+        return " ".repeat(leftPad) + trimmed
     }
 
     private fun wrapText(text: String, width: Int): List<String> {
+        if (width <= 0) return listOf(text)
         if (text.length <= width) return listOf(text)
-        val words = text.split(" ")
+        val words = text.split(" ").filter { it.isNotEmpty() }
         val lines = mutableListOf<String>()
         var current = ""
         for (word in words) {
-            if (current.isEmpty()) {
+            if (word.length > width) {
+                if (current.isNotEmpty()) {
+                    lines.add(current)
+                    current = ""
+                }
+                word.chunked(width).forEachIndexed { idx, chunk ->
+                    if (idx < (word.length - 1) / width) lines.add(chunk) else current = chunk
+                }
+            } else if (current.isEmpty()) {
                 current = word
             } else if (current.length + 1 + word.length <= width) {
                 current += " $word"
@@ -68,33 +109,39 @@ object EscPosFormatter {
 
     private fun buildEscPosBytes(
         previewLines: List<String>,
-        headerLinesCount: Int,
-        config: RestaurantConfig
+        centeredHeaderLines: Int,
+        config: RestaurantConfig,
+        kickCashDrawer: Boolean
     ): ByteArray {
+        val w = charsPerLine(config)
         val out = ByteArrayOutputStream()
-        // Initialize printer
-        out.write(byteArrayOf(0x1B, 0x40))
-        // Line spacing normal
-        out.write(byteArrayOf(0x1B, 0x32))
+        out.write(byteArrayOf(0x1B, 0x40)) // Initialize printer
+        out.write(byteArrayOf(0x1B, 0x32)) // Normal line spacing
 
         val charset = Charset.forName("US-ASCII")
 
         previewLines.forEachIndexed { idx, line ->
             val clean = sanitize(line, config.currencySymbol)
-            if (idx < headerLinesCount) {
-                // Bold + center for title lines
+            val trimmed = clean.trim()
+            if (idx < centeredHeaderLines) {
                 out.write(byteArrayOf(0x1B, 0x61, 0x01)) // center
                 out.write(byteArrayOf(0x1B, 0x45, 0x01)) // bold on
                 if (idx == 0) {
-                    out.write(byteArrayOf(0x1D, 0x21, 0x11)) // double width+height
+                    // Use double-width + double-height only if text fits half width; otherwise double-height
+                    val sizeCmd: Byte = if (trimmed.length <= w / 2) 0x11 else 0x01
+                    out.write(byteArrayOf(0x1D, 0x21, sizeCmd))
                 }
-                out.write(clean.trim().toByteArray(charset))
+                out.write(trimmed.toByteArray(charset))
                 out.write(byteArrayOf(0x0A))
                 out.write(byteArrayOf(0x1D, 0x21, 0x00)) // normal size
                 out.write(byteArrayOf(0x1B, 0x45, 0x00)) // bold off
                 out.write(byteArrayOf(0x1B, 0x61, 0x00)) // left align
             } else {
-                if (line.startsWith("TOTAL") || line.startsWith("GRAND TOTAL")) {
+                val shouldBold = trimmed.startsWith("TOTAL") ||
+                    trimmed.startsWith("GRAND TOTAL") ||
+                    trimmed == "TAX INVOICE" ||
+                    trimmed == "VOIDED INVOICE"
+                if (shouldBold) {
                     out.write(byteArrayOf(0x1B, 0x45, 0x01))
                     out.write(clean.toByteArray(charset))
                     out.write(byteArrayOf(0x0A))
@@ -106,20 +153,24 @@ object EscPosFormatter {
             }
         }
 
-        // Feed lines
-        out.write(byteArrayOf(0x1B, 0x64, 0x04))
+        out.write(byteArrayOf(0x1B, 0x64, 0x04)) // Feed 4 lines
 
-        // Open cash drawer pulse if enabled
-        if (config.openCashDrawer) {
+        // Only kick cash drawer on customer bills/settlements (never KOTs or reports)
+        if (kickCashDrawer && config.openCashDrawer) {
             out.write(byteArrayOf(0x1B, 0x70, 0x00, 0x19, 0xFA.toByte()))
         }
 
-        // Auto-cut paper if enabled
         if (config.autoCut) {
             out.write(byteArrayOf(0x1D, 0x56, 0x42, 0x00))
         }
         return out.toByteArray()
     }
+
+    private fun resolveGstRate(storedRate: Double, config: RestaurantConfig): Double =
+        if (storedRate >= 0.0) storedRate else config.gstRatePercent
+
+    private fun formatRateLabel(halfRate: Double): String =
+        DecimalFormat("0.##", DecimalFormatSymbols(Locale.US)).format(halfRate)
 
     fun formatKot(
         kotNumber: Long,
@@ -131,6 +182,7 @@ object EscPosFormatter {
         deltaItems: List<OrderLineItem>,
         config: RestaurantConfig,
         isReprint: Boolean = false,
+        orderNotes: String = "",
         timestampMillis: Long = System.currentTimeMillis()
     ): FormattedTicket {
         val w = charsPerLine(config)
@@ -139,27 +191,31 @@ object EscPosFormatter {
         val lines = mutableListOf<String>()
 
         lines.add(centerText("KOT #$kotNumber" + if (isReprint) " [REPRINT]" else "", w))
-        lines.add(centerText(config.restaurantName.uppercase(), w))
+        lines.add(centerText(config.restaurantName.uppercase(Locale.US), w))
+        val headerLines = 2
         lines.add(heavyDivider)
-        lines.add(padLine("Order: #$orderNumber", orderType.shortLabel.uppercase(), w))
+        lines.add(padLine("Order: #$orderNumber", orderType.shortLabel.uppercase(Locale.US), w))
+        val timeStr = timeOnlyFormat().format(Date(timestampMillis))
         if (tableCode.isNotBlank()) {
-            lines.add(padLine("TABLE: $tableCode", timeOnlyFormat.format(Date(timestampMillis)), w))
+            lines.add(padLine("TABLE: $tableCode", timeStr, w))
         } else {
-            lines.add(padLine("Time: ${timeOnlyFormat.format(Date(timestampMillis))}", "NO TABLE", w))
+            lines.add(padLine("Time: $timeStr", orderType.shortLabel.uppercase(Locale.US), w))
         }
         if (customerName.isNotBlank()) {
-            lines.add("Guest: $customerName")
+            wrapText("Guest: $customerName", w).forEach { lines.add(it) }
         }
         if (externalRef.isNotBlank()) {
-            lines.add("Web Ref: $externalRef")
+            wrapText("Web Ref: $externalRef", w).forEach { lines.add(it) }
         }
         lines.add(divider)
         lines.add(padLine("QTY  ITEM", "STN", w))
         lines.add(divider)
 
+        var totalQty = 0
         deltaItems.forEach { item ->
             val qty = if (isReprint) item.quantity else item.unsentQty.takeIf { it > 0 } ?: item.quantity
-            val stn = item.prepStation.take(3).uppercase()
+            totalQty += qty
+            val stn = item.prepStation.take(3).uppercase(Locale.US)
             val label = "${qty}x ${item.name}" + if (item.portion == "Half") " (H)" else ""
             lines.add(padLine(label, stn, w))
             if (item.modifiers.isNotEmpty()) {
@@ -170,16 +226,18 @@ object EscPosFormatter {
             }
         }
 
-        lines.add(heavyDivider)
-        val totalQty = deltaItems.sumOf {
-            if (isReprint) it.quantity else it.unsentQty.takeIf { q -> q > 0 } ?: it.quantity
+        if (config.showKotNotes && orderNotes.isNotBlank()) {
+            lines.add(divider)
+            wrapText("ORDER NOTE: $orderNotes", w).forEach { lines.add(it) }
         }
+
+        lines.add(heavyDivider)
         lines.add(padLine("Total Items", "$totalQty", w))
         lines.add(centerText("--- KITCHEN COPY ---", w))
 
         return FormattedTicket(
             previewText = lines.joinToString("\n"),
-            escPosBytes = buildEscPosBytes(lines, 2, config)
+            escPosBytes = buildEscPosBytes(lines, headerLines, config, kickCashDrawer = false)
         )
     }
 
@@ -190,16 +248,17 @@ object EscPosFormatter {
         billNumberOverride: String = ""
     ): FormattedTicket {
         val w = charsPerLine(config)
-        val sym = config.currencySymbol
+        val sym = config.currencySymbol.ifBlank { "₹" }
         val divider = "-".repeat(w)
         val heavyDivider = "=".repeat(w)
         val lines = mutableListOf<String>()
-        var headerLines = 1
 
-        lines.add(centerText(config.restaurantName.uppercase(), w))
+        lines.add(centerText(config.restaurantName.uppercase(Locale.US), w))
+        var headerLines = 1
         if (config.tagline.isNotBlank()) {
-            wrapText(config.tagline, w).forEach { lines.add(centerText(it, w)) }
-            headerLines++
+            val wrappedTagline = wrapText(config.tagline, w)
+            wrappedTagline.forEach { lines.add(centerText(it, w)) }
+            headerLines += wrappedTagline.size
         }
         if (config.address.isNotBlank()) {
             wrapText(config.address, w).forEach { lines.add(centerText(it, w)) }
@@ -222,15 +281,16 @@ object EscPosFormatter {
         } else {
             lines.add("Order #: ${order.orderNumber}")
         }
-        lines.add("Date: ${dateTimeFormat.format(Date())}")
+        val orderDate = order.createdAt?.toDate() ?: Date()
+        lines.add("Date: ${dateTimeFormat().format(orderDate)}")
         if (order.customerName.isNotBlank()) {
-            lines.add("Customer: ${order.customerName}")
+            wrapText("Customer: ${order.customerName}", w).forEach { lines.add(it) }
         }
         if (order.customerPhone.isNotBlank()) {
             lines.add("Phone: ${order.customerPhone}")
         }
         if (order.externalRef.isNotBlank()) {
-            lines.add("Web Ref: ${order.externalRef}")
+            wrapText("Web Ref: ${order.externalRef}", w).forEach { lines.add(it) }
         }
         lines.add(divider)
         lines.add(padLine("ITEM            QTY", "AMT", w))
@@ -254,9 +314,9 @@ object EscPosFormatter {
         if (order.packingChargeApplied > 0.0) {
             lines.add(padLine("Packing Chg", formatMoney(order.packingChargeApplied, sym), w))
         }
-        if (config.showGstBreakdown && config.gstRatePercent > 0.0) {
-            val halfRate = config.gstRatePercent / 2.0
-            val rateStr = if (halfRate % 1.0 == 0.0) halfRate.toInt().toString() else halfRate.toString()
+        val appliedGst = resolveGstRate(order.gstRateApplied, config)
+        if (config.showGstBreakdown && (appliedGst > 0.0 || order.cgstAmount > 0.0 || order.sgstAmount > 0.0)) {
+            val rateStr = formatRateLabel(appliedGst / 2.0)
             lines.add(padLine("CGST ($rateStr%)", formatMoney(order.cgstAmount, sym), w))
             lines.add(padLine("SGST ($rateStr%)", formatMoney(order.sgstAmount, sym), w))
         }
@@ -278,7 +338,7 @@ object EscPosFormatter {
 
         return FormattedTicket(
             previewText = lines.joinToString("\n"),
-            escPosBytes = buildEscPosBytes(lines, headerLines.coerceAtMost(2), config)
+            escPosBytes = buildEscPosBytes(lines, headerLines, config, kickCashDrawer = true)
         )
     }
 
@@ -287,12 +347,18 @@ object EscPosFormatter {
         config: RestaurantConfig
     ): FormattedTicket {
         val w = charsPerLine(config)
-        val sym = config.currencySymbol
+        val sym = config.currencySymbol.ifBlank { "₹" }
         val divider = "-".repeat(w)
         val heavyDivider = "=".repeat(w)
         val lines = mutableListOf<String>()
 
-        lines.add(centerText(config.restaurantName.uppercase(), w))
+        lines.add(centerText(config.restaurantName.uppercase(Locale.US), w))
+        var headerLines = 1
+        if (config.tagline.isNotBlank()) {
+            val wrappedTagline = wrapText(config.tagline, w)
+            wrappedTagline.forEach { lines.add(centerText(it, w)) }
+            headerLines += wrappedTagline.size
+        }
         if (config.address.isNotBlank()) {
             wrapText(config.address, w).forEach { lines.add(centerText(it, w)) }
         }
@@ -310,10 +376,19 @@ object EscPosFormatter {
             lines.add("Order #: ${bill.orderNumber}")
         }
         val ts = bill.createdAt?.toDate() ?: Date()
-        lines.add("Date: ${dateTimeFormat.format(ts)}")
+        lines.add("Date: ${dateTimeFormat().format(ts)}")
+        if (bill.customerName.isNotBlank()) {
+            wrapText("Customer: ${bill.customerName}", w).forEach { lines.add(it) }
+        }
+        if (bill.customerPhone.isNotBlank()) {
+            lines.add("Phone: ${bill.customerPhone}")
+        }
         lines.add(divider)
         bill.parsedSummary().forEach { row ->
-            lines.add(padLine("${row.qty}x ${row.name}", formatMoney(row.amount, sym), w))
+            lines.add(padLine(row.name, formatMoney(row.amount, sym), w))
+            if (row.price > 0.0) {
+                lines.add("  ${row.qty} x ${formatMoney(row.price, sym, false)}")
+            }
         }
         lines.add(divider)
         lines.add(padLine("Subtotal", formatMoney(bill.subtotal, sym), w))
@@ -326,9 +401,9 @@ object EscPosFormatter {
         if (bill.packingCharge > 0.0) {
             lines.add(padLine("Packing Chg", formatMoney(bill.packingCharge, sym), w))
         }
-        if (config.showGstBreakdown && config.gstRatePercent > 0.0) {
-            val halfRate = config.gstRatePercent / 2.0
-            val rateStr = if (halfRate % 1.0 == 0.0) halfRate.toInt().toString() else halfRate.toString()
+        val appliedGst = resolveGstRate(bill.gstRateApplied, config)
+        if (config.showGstBreakdown && (appliedGst > 0.0 || bill.cgstAmount > 0.0 || bill.sgstAmount > 0.0)) {
+            val rateStr = formatRateLabel(appliedGst / 2.0)
             lines.add(padLine("CGST ($rateStr%)", formatMoney(bill.cgstAmount, sym), w))
             lines.add(padLine("SGST ($rateStr%)", formatMoney(bill.sgstAmount, sym), w))
         }
@@ -338,15 +413,19 @@ object EscPosFormatter {
         lines.add(heavyDivider)
         lines.add(padLine("GRAND TOTAL", formatMoney(bill.grandTotal, sym), w))
         lines.add(heavyDivider)
-        val mode = PaymentMode.fromRaw(bill.paymentMode)
-        lines.add(padLine("Paid via", mode.label.uppercase(), w))
-        if (mode == PaymentMode.SPLIT) {
-            if (bill.cashPaid > 0.0) lines.add(padLine("  Cash", formatMoney(bill.cashPaid, sym), w))
-            if (bill.upiPaid > 0.0) lines.add(padLine("  UPI", formatMoney(bill.upiPaid, sym), w))
-            if (bill.cardPaid > 0.0) lines.add(padLine("  Card", formatMoney(bill.cardPaid, sym), w))
-        }
-        if (bill.status == "VOID" && bill.voidReason.isNotBlank()) {
-            lines.add("Reason: ${bill.voidReason}")
+        if (bill.status == "VOID") {
+            lines.add(padLine("Status", "VOIDED", w))
+            if (bill.voidReason.isNotBlank()) {
+                wrapText("Reason: ${bill.voidReason}", w).forEach { lines.add(it) }
+            }
+        } else {
+            val mode = PaymentMode.fromRaw(bill.paymentMode)
+            lines.add(padLine("Paid via", mode.label.uppercase(Locale.US), w))
+            if (mode == PaymentMode.SPLIT) {
+                if (bill.cashPaid > 0.0) lines.add(padLine("  Cash", formatMoney(bill.cashPaid, sym), w))
+                if (bill.upiPaid > 0.0) lines.add(padLine("  UPI", formatMoney(bill.upiPaid, sym), w))
+                if (bill.cardPaid > 0.0) lines.add(padLine("  Card", formatMoney(bill.cardPaid, sym), w))
+            }
         }
         if (config.invoiceFooter.isNotBlank()) {
             lines.add("")
@@ -358,7 +437,7 @@ object EscPosFormatter {
 
         return FormattedTicket(
             previewText = lines.joinToString("\n"),
-            escPosBytes = buildEscPosBytes(lines, 1, config)
+            escPosBytes = buildEscPosBytes(lines, headerLines, config, kickCashDrawer = bill.status != "VOID")
         )
     }
 
@@ -376,14 +455,14 @@ object EscPosFormatter {
         config: RestaurantConfig
     ): FormattedTicket {
         val w = charsPerLine(config)
-        val sym = config.currencySymbol
+        val sym = config.currencySymbol.ifBlank { "₹" }
         val divider = "-".repeat(w)
         val heavyDivider = "=".repeat(w)
         val lines = mutableListOf(
-            centerText(config.restaurantName.uppercase(), w),
+            centerText(config.restaurantName.uppercase(Locale.US), w),
             centerText(title, w),
             heavyDivider,
-            "Date: ${dateTimeFormat.format(Date())}",
+            "Date: ${dateTimeFormat().format(Date())}",
             divider,
             padLine("Settled Bills", "$billCount", w),
             padLine("Gross Sales", formatMoney(grossSales, sym), w),
@@ -401,7 +480,7 @@ object EscPosFormatter {
         )
         return FormattedTicket(
             previewText = lines.joinToString("\n"),
-            escPosBytes = buildEscPosBytes(lines, 2, config)
+            escPosBytes = buildEscPosBytes(lines, 2, config, kickCashDrawer = false)
         )
     }
 }

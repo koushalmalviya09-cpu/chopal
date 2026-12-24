@@ -1,6 +1,8 @@
 package com.example.ui.components
 
 import android.content.Intent
+import android.widget.Toast
+import java.util.Locale
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -110,7 +112,7 @@ fun ChopalTopBar(
                     Spacer(Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = restaurantName.uppercase(),
+                            text = restaurantName.uppercase(Locale.getDefault()),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.Bold,
@@ -466,7 +468,11 @@ fun TicketPreviewDialog(
                                 putExtra(Intent.EXTRA_SUBJECT, data.title)
                                 putExtra(Intent.EXTRA_TEXT, data.formatted.previewText)
                             }
-                            context.startActivity(Intent.createChooser(shareIntent, "Share ${data.title}"))
+                            runCatching {
+                                context.startActivity(Intent.createChooser(shareIntent, "Share ${data.title}"))
+                            }.onFailure {
+                                Toast.makeText(context, "No app available to share ticket", Toast.LENGTH_SHORT).show()
+                            }
                         },
                         modifier = Modifier
                             .weight(1f)

@@ -135,6 +135,8 @@ service cloud.firestore {
         data.kotBatches is list && data.kotBatches.size() <= 50 &&
         data.discountType in ['NONE', 'PERCENT', 'FLAT'] &&
         isOptNumber(data, 'discountValue', 0, 1000000) &&
+        (data.discountType != 'PERCENT' || !('discountValue' in data) || data.discountValue <= 100) &&
+        isOptNumber(data, 'gstRateApplied', 0, 40) &&
         isOptNumber(data, 'packingChargeApplied', 0, 50000) &&
         isOptNumber(data, 'serviceChargeApplied', 0, 50000) &&
         data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 5000000 &&
@@ -164,6 +166,7 @@ service cloud.firestore {
         isOptNumber(data, 'discountAmount', 0, 5000000) &&
         isOptNumber(data, 'packingCharge', 0, 50000) &&
         isOptNumber(data, 'serviceCharge', 0, 50000) &&
+        isOptNumber(data, 'gstRateApplied', 0, 40) &&
         isOptNumber(data, 'cgstAmount', 0, 2000000) &&
         isOptNumber(data, 'sgstAmount', 0, 2000000) &&
         isOptNumber(data, 'roundOffAmount', -10, 10) &&
@@ -258,7 +261,7 @@ service cloud.firestore {
           existing().status != 'CANCELLED' &&
           incoming().createdAt == existing().createdAt &&
           incoming().orderNumber == existing().orderNumber &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['orderType', 'status', 'tableId', 'tableCode', 'customerName', 'customerPhone', 'externalRef', 'items', 'kotBatches', 'discountType', 'discountValue', 'packingChargeApplied', 'serviceChargeApplied', 'subtotal', 'discountAmount', 'taxableAmount', 'cgstAmount', 'sgstAmount', 'roundOffAmount', 'grandTotal', 'notes', 'billNumber', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['orderType', 'status', 'tableId', 'tableCode', 'customerName', 'customerPhone', 'externalRef', 'items', 'kotBatches', 'discountType', 'discountValue', 'gstRateApplied', 'packingChargeApplied', 'serviceChargeApplied', 'subtotal', 'discountAmount', 'taxableAmount', 'cgstAmount', 'sgstAmount', 'roundOffAmount', 'grandTotal', 'notes', 'billNumber', 'updatedAt']);
 
         allow delete: if isOwner(userId) && isValidId(orderId) && existing().status == 'OPEN' && existing().kotBatches.size() == 0;
       }

@@ -270,6 +270,7 @@ test("Tables, Orders & Bills: lifecycle, delta KOT, terminal lock, void transiti
       kotBatches: [],
       discountType: "NONE",
       discountValue: 0,
+      gstRateApplied: 5.0,
       packingChargeApplied: 0,
       serviceChargeApplied: 0,
       subtotal: 340,
@@ -282,6 +283,15 @@ test("Tables, Orders & Bills: lifecycle, delta KOT, terminal lock, void transiti
       notes: "",
       createdAt: ts,
       updatedAt: ts,
+    })
+  );
+
+  // Reject percent discount above 100%
+  await assertFails(
+    orderRef.update({
+      discountType: "PERCENT",
+      discountValue: 150,
+      updatedAt: nowPast(2500),
     })
   );
 
@@ -327,6 +337,7 @@ test("Tables, Orders & Bills: lifecycle, delta KOT, terminal lock, void transiti
       itemsSummary: [{ name: "Dal Makhani", qty: 1, price: 340, amount: 340 }],
       subtotal: 340,
       discountAmount: 0,
+      gstRateApplied: 5.0,
       packingCharge: 0,
       serviceCharge: 0,
       cgstAmount: 8.5,

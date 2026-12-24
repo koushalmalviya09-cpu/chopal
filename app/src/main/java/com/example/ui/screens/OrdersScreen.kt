@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -49,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.OrderStatus
@@ -57,6 +60,7 @@ import com.example.data.model.PaymentMode
 import com.example.data.model.RestaurantConfig
 import com.example.data.model.RestaurantOrder
 import com.example.data.model.formatMoney
+import com.example.data.model.normalizeWebUrl
 import com.example.ui.components.StatusBadge
 import com.example.ui.theme.CharcoalCard
 import com.example.ui.theme.InkMuted
@@ -90,7 +94,9 @@ fun OrdersScreen(
 
     val filteredOrders = remember(orders, filterTab) {
         when (filterTab) {
-            "WEBSITE" -> orders.filter { it.orderType == OrderType.WEBSITE.name }
+            "WEBSITE" -> orders
+                .filter { it.orderType == OrderType.WEBSITE.name }
+                .sortedBy { it.status == OrderStatus.SETTLED.name || it.status == OrderStatus.CANCELLED.name }
             "COMPLETED" -> orders.filter {
                 it.status == OrderStatus.SETTLED.name || it.status == OrderStatus.CANCELLED.name
             }
@@ -136,9 +142,15 @@ fun OrdersScreen(
                 }
                 if (config.websiteUrl.isNotBlank()) {
                     TextButton(onClick = {
-                        val url = if (config.websiteUrl.startsWith("http")) config.websiteUrl else "https://${config.websiteUrl}"
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        val url = normalizeWebUrl(config.websiteUrl)
+                        if (url == null) {
+                            Toast.makeText(context, "Please enter a valid website URL in Settings", Toast.LENGTH_SHORT).show()
+                        } else {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }.onFailure {
+                                Toast.makeText(context, "No browser found to open URL", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }) {
                         Icon(Icons.Rounded.OpenInNew, contentDescription = "Open website", modifier = Modifier.size(16.dp))
@@ -251,6 +263,7 @@ fun OrdersScreen(
                         value = guestPhone,
                         onValueChange = { guestPhone = it.take(20) },
                         label = { Text("Phone Number") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -259,7 +272,7 @@ fun OrdersScreen(
             confirmButton = {
                 Button(onClick = {
                     showNewWebOrderDialog = false
-                    onStartWebsiteOrder(guestName, guestPhone, webRef)
+                    onStartWebsiteOrder(guestName.trim(), guestPhone.trim(), webRef.trim())
                 }) {
                     Text("Punch Dishes")
                 }
@@ -329,7 +342,7 @@ private fun OrderTicketCard(
                 StatusBadge(label = status.label, textColor = statusColor, backgroundColor = statusBg)
             }
 
-            if (order.customerName.isNotBlank() || order.externalRef.isNotBlank()) {
+            if (order.customerName.isNotBlank() || order.externalRef.isNotBlank() || order.customerPhone.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     listOf(order.externalRef, order.customerName, order.customerPhone).filter { it.isNotBlank() }.joinToString(" • "),

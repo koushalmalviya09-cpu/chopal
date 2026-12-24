@@ -50,6 +50,7 @@ import com.example.data.model.OrderType
 import com.example.data.model.RestaurantConfig
 import com.example.data.model.SettledBill
 import com.example.data.model.formatMoney
+import com.example.data.model.isSameLocalDay
 import com.example.ui.components.StatusBadge
 import com.example.ui.theme.CharcoalCard
 import com.example.ui.theme.CharcoalElevated
@@ -90,9 +91,9 @@ fun SalesScreen(
     val dateFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
 
     val filteredBills = remember(bills, range) {
-        val nowDay = System.currentTimeMillis() / 86_400_000L
+        val nowMillis = System.currentTimeMillis()
         if (range == "TODAY") {
-            bills.filter { ((it.createdAt?.toDate()?.time ?: System.currentTimeMillis()) / 86_400_000L) == nowDay }
+            bills.filter { isSameLocalDay(it.createdAt?.toDate()?.time ?: nowMillis, nowMillis) }
         } else {
             bills
         }
@@ -350,7 +351,7 @@ fun SalesScreen(
     }
 
     voidTarget?.let { bill ->
-        var reason by remember { mutableStateOf("") }
+        var reason by remember(bill.id) { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { voidTarget = null },
             containerColor = CharcoalCard,

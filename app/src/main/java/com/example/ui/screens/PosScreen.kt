@@ -56,10 +56,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
+import java.util.Locale
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -119,6 +123,16 @@ fun PosScreen(
     var showDiscountDialog by remember { mutableStateOf(false) }
     var showCustomerDialog by remember { mutableStateOf(false) }
     var showSettleDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(categories) {
+        if (selectedCategoryId != "ALL" && categories.none { it.id == selectedCategoryId }) {
+            selectedCategoryId = "ALL"
+        }
+    }
+
+    val vegFilteredCount = remember(menuItems, vegOnly) {
+        if (vegOnly) menuItems.count { it.veg } else menuItems.size
+    }
 
     val filteredItems = remember(menuItems, selectedCategoryId, vegOnly, searchQuery) {
         menuItems.filter { item ->
@@ -228,7 +242,7 @@ fun PosScreen(
                     FilterChip(
                         selected = selectedCategoryId == "ALL",
                         onClick = { selectedCategoryId = "ALL" },
-                        label = { Text("All (${menuItems.size})") },
+                        label = { Text("All ($vegFilteredCount)") },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                             selectedLabelColor = MaterialTheme.colorScheme.primary
@@ -249,33 +263,68 @@ fun PosScreen(
 
                 // Dish Grid
                 val minWidth = if (config.gridDensity == "COMPACT") 148.dp else 170.dp
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = minWidth),
-                    contentPadding = PaddingValues(
-                        start = 14.dp,
-                        end = 14.dp,
-                        top = 2.dp,
-                        bottom = if (!isWide && cart.totalItemCount > 0) 88.dp else 20.dp
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                ) {
-                    items(filteredItems, key = { it.id }) { item ->
-                        val qtyInCart = cart.items.filter { it.menuItemId == item.id }.sumOf { it.quantity }
-                        MenuDishCard(
-                            item = item,
-                            qtyInCart = qtyInCart,
-                            currency = config.currencySymbol,
-                            onQuickAdd = {
-                                if (item.available) onAddItem(item, "Full", emptyList(), "")
-                            },
-                            onCustomize = {
-                                if (item.available) customizingItem = item
+                if (filteredItems.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = InkMuted,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Text("No dishes match your filters", style = MaterialTheme.typography.titleMedium, color = InkPrimary)
+                            if (searchQuery.isNotBlank() || vegOnly || selectedCategoryId != "ALL") {
+                                OutlinedButton(
+                                    onClick = {
+                                        searchQuery = ""
+                                        vegOnly = false
+                                        selectedCategoryId = "ALL"
+                                    },
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Text("Reset Filters")
+                                }
                             }
-                        )
+                        }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = minWidth),
+                        contentPadding = PaddingValues(
+                            start = 14.dp,
+                            end = 14.dp,
+                            top = 2.dp,
+                            bottom = if (!isWide && cart.totalItemCount > 0) 88.dp else 20.dp
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        items(filteredItems, key = { it.id }) { item ->
+                            val qtyInCart = cart.items.filter { it.menuItemId == item.id }.sumOf { it.quantity }
+                            MenuDishCard(
+                                item = item,
+                                qtyInCart = qtyInCart,
+                                currency = config.currencySymbol,
+                                onQuickAdd = {
+                                    if (item.available) onAddItem(item, "Full", emptyList(), "")
+                                },
+                                onCustomize = {
+                                    if (item.available) customizingItem = item
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -660,8 +709,8 @@ private fun CartPanelContent(
         if (packingCharge > 0.0) TotalRow("Packing Chg", formatMoney(packingCharge, sym))
         if (config.gstRatePercent > 0.0) {
             val half = config.gstRatePercent / 2.0
-            val rateLbl = if (half % 1.0 == 0.0) "${half.toInt()}%" else "$half%"
-            TotalRow("CGST ($rateLbl) + SGST ($rateLbl)", formatMoney(cgst + sgst, sym))
+            val rateFmt = DecimalFormat("0.##", DecimalFormatSymbols(Locale.US)).format(half)
+            TotalRow("CGST ($rateFmt%) + SGST ($rateFmt%)", formatMoney(cgst + sgst, sym))
         }
         if (roundOff != 0.0) TotalRow("Round Off", formatMoney(roundOff, sym))
 
@@ -766,7 +815,7 @@ private fun CartLineRow(
                     )
                 }
                 Text(
-                    formatMoney(line.lineTotal, currency, includeDecimals = false),
+                    formatMoney(line.lineTotal, currency, includeDecimals = line.lineTotal % 1.0 != 0.0),
                     style = MonoPriceSmall,
                     color = InkPrimary
                 )

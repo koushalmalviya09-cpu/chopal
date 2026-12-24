@@ -6,6 +6,9 @@ import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
+import java.util.Calendar
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -205,19 +208,24 @@ data class OrderLineItem(
 
     companion object {
         @Suppress("UNCHECKED_CAST")
-        fun fromMap(map: Map<String, Any?>): OrderLineItem = OrderLineItem(
-            lineId = map["lineId"] as? String ?: "",
-            menuItemId = map["menuItemId"] as? String ?: "",
-            name = map["name"] as? String ?: "",
-            unitPrice = (map["unitPrice"] as? Number)?.toDouble() ?: 0.0,
-            quantity = (map["quantity"] as? Number)?.toInt() ?: 1,
-            sentToKitchenQty = (map["sentToKitchenQty"] as? Number)?.toInt() ?: 0,
-            veg = map["veg"] as? Boolean ?: true,
-            prepStation = map["prepStation"] as? String ?: PrepStation.KITCHEN.name,
-            portion = map["portion"] as? String ?: "Full",
-            modifiers = (map["modifiers"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-            note = map["note"] as? String ?: ""
-        )
+        fun fromMap(map: Map<String, Any?>): OrderLineItem {
+            val qty = ((map["quantity"] as? Number)?.toInt() ?: 1).coerceIn(1, 999)
+            val sent = ((map["sentToKitchenQty"] as? Number)?.toInt() ?: 0).coerceIn(0, qty)
+            val price = safeFinite((map["unitPrice"] as? Number)?.toDouble() ?: 0.0, 0.0, 100000.0)
+            return OrderLineItem(
+                lineId = map["lineId"] as? String ?: "",
+                menuItemId = map["menuItemId"] as? String ?: "",
+                name = map["name"] as? String ?: "",
+                unitPrice = price,
+                quantity = qty,
+                sentToKitchenQty = sent,
+                veg = map["veg"] as? Boolean ?: true,
+                prepStation = map["prepStation"] as? String ?: PrepStation.KITCHEN.name,
+                portion = map["portion"] as? String ?: "Full",
+                modifiers = (map["modifiers"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+                note = map["note"] as? String ?: ""
+            )
+        }
     }
 }
 
@@ -257,6 +265,7 @@ data class RestaurantOrder(
     val kotBatches: List<Map<String, Any>> = emptyList(),
     val discountType: String = DiscountType.NONE.name,
     val discountValue: Double = 0.0,
+    val gstRateApplied: Double = -1.0,
     val packingChargeApplied: Double = 0.0,
     val serviceChargeApplied: Double = 0.0,
     val subtotal: Double = 0.0,
@@ -292,9 +301,9 @@ data class BillLineSummary(
     companion object {
         fun fromMap(map: Map<String, Any?>): BillLineSummary = BillLineSummary(
             name = map["name"] as? String ?: "",
-            qty = (map["qty"] as? Number)?.toInt() ?: 1,
-            price = (map["price"] as? Number)?.toDouble() ?: 0.0,
-            amount = (map["amount"] as? Number)?.toDouble() ?: 0.0
+            qty = ((map["qty"] as? Number)?.toInt() ?: 1).coerceIn(0, 999),
+            price = safeFinite((map["price"] as? Number)?.toDouble() ?: 0.0, 0.0, 100000.0),
+            amount = safeFinite((map["amount"] as? Number)?.toDouble() ?: 0.0, 0.0, 10000000.0)
         )
     }
 }
@@ -314,6 +323,7 @@ data class SettledBill(
     val itemsSummary: List<Map<String, Any>> = emptyList(),
     val subtotal: Double = 0.0,
     val discountAmount: Double = 0.0,
+    val gstRateApplied: Double = -1.0,
     val packingCharge: Double = 0.0,
     val serviceCharge: Double = 0.0,
     val cgstAmount: Double = 0.0,
@@ -345,7 +355,11 @@ data class BillCalculation(
 )
 
 object OrderCalculator {
-    private fun round2(value: Double): Double = (value * 100.0).roundToLong() / 100.0
+    private fun round2(value: Double): Double {
+        if (!value.isFinite()) return 0.0
+        val rounded = (value * 100.0).roundToLong() / 100.0
+        return if (rounded == 0.0) 0.0 else rounded
+    }
 
     fun calculate(
         items: List<OrderLineItem>,
@@ -354,28 +368,37 @@ object OrderCalculator {
         discountValue: Double,
         config: RestaurantConfig
     ): BillCalculation {
-        val rawSubtotal = round2(items.sumOf { it.unitPrice * it.quantity })
+        val rawSubtotal = round2(
+            items.sumOf { line ->
+                val price = safeFinite(line.unitPrice, 0.0, 100000.0)
+                val qty = line.quantity.coerceIn(0, 999)
+                price * qty
+            }
+        )
+        val safeDiscountVal = safeFinite(discountValue, 0.0, 1000000.0)
         val discount = when (discountType) {
             DiscountType.NONE -> 0.0
-            DiscountType.PERCENT -> round2(rawSubtotal * (discountValue.coerceIn(0.0, 100.0) / 100.0))
-            DiscountType.FLAT -> round2(discountValue.coerceIn(0.0, rawSubtotal))
+            DiscountType.PERCENT -> round2(rawSubtotal * (safeDiscountVal.coerceIn(0.0, 100.0) / 100.0))
+            DiscountType.FLAT -> round2(safeDiscountVal.coerceIn(0.0, rawSubtotal))
         }
         val afterDiscount = (rawSubtotal - discount).coerceAtLeast(0.0)
-        val serviceCharge = if (orderType == OrderType.DINE_IN && config.serviceChargePercent > 0.0) {
-            round2(afterDiscount * (config.serviceChargePercent / 100.0))
+        val safeServicePct = safeFinite(config.serviceChargePercent, 0.0, 30.0)
+        val serviceCharge = if (orderType == OrderType.DINE_IN && safeServicePct > 0.0 && items.isNotEmpty()) {
+            round2(afterDiscount * (safeServicePct / 100.0))
         } else {
             0.0
         }
+        val safePacking = safeFinite(config.packingCharge, 0.0, 5000.0)
         val packingCharge = if (
             (orderType == OrderType.TAKEAWAY || orderType == OrderType.DELIVERY || orderType == OrderType.WEBSITE) &&
             items.isNotEmpty()
         ) {
-            round2(config.packingCharge.coerceAtLeast(0.0))
+            round2(safePacking)
         } else {
             0.0
         }
         val baseAmount = round2(afterDiscount + serviceCharge + packingCharge)
-        val gstRate = config.gstRatePercent.coerceAtLeast(0.0)
+        val gstRate = safeFinite(config.gstRatePercent, 0.0, 40.0)
 
         val taxableAmount: Double
         val totalGst: Double
@@ -419,6 +442,69 @@ object OrderCalculator {
     }
 }
 
+fun safeFinite(value: Double, min: Double = 0.0, max: Double = Double.MAX_VALUE): Double {
+    return if (value.isFinite()) value.coerceIn(min, max) else min
+}
+
+fun sanitizeDecimalInput(raw: String, maxDecimals: Int = 2): String {
+    val sb = StringBuilder()
+    var seenDot = false
+    var decimals = 0
+    for (c in raw) {
+        if (c.isDigit()) {
+            if (seenDot) {
+                if (decimals >= maxDecimals) continue
+                decimals++
+            }
+            sb.append(c)
+        } else if (c == '.' && !seenDot) {
+            seenDot = true
+            sb.append(c)
+        }
+    }
+    return sb.toString()
+}
+
+fun normalizeWebUrl(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val lower = trimmed.lowercase(Locale.US)
+    val candidate = when {
+        lower.startsWith("http://") || lower.startsWith("https://") -> trimmed
+        trimmed.contains("://") -> return null // Reject non-http schemes like javascript:, file:, etc.
+        else -> "https://$trimmed"
+    }
+    val hostPart = candidate.substringAfter("://").substringBefore("/").substringBefore("?")
+    return if (hostPart.contains(".") && !hostPart.contains(" ")) candidate else null
+}
+
+fun isSameLocalDay(millisA: Long, millisB: Long = System.currentTimeMillis()): Boolean {
+    val calA = Calendar.getInstance().apply { timeInMillis = millisA }
+    val calB = Calendar.getInstance().apply { timeInMillis = millisB }
+    return calA.get(Calendar.YEAR) == calB.get(Calendar.YEAR) &&
+        calA.get(Calendar.DAY_OF_YEAR) == calB.get(Calendar.DAY_OF_YEAR)
+}
+
+fun naturalCodeComparator(a: String, b: String): Int {
+    val regex = Regex("(\\d+|\\D+)")
+    val partsA = regex.findAll(a.trim()).map { it.value }.toList()
+    val partsB = regex.findAll(b.trim()).map { it.value }.toList()
+    val minSize = minOf(partsA.size, partsB.size)
+    for (i in 0 until minSize) {
+        val pa = partsA[i]
+        val pb = partsB[i]
+        val na = pa.toLongOrNull()
+        val nb = pb.toLongOrNull()
+        val cmp = if (na != null && nb != null) {
+            na.compareTo(nb)
+        } else {
+            pa.compareTo(pb, ignoreCase = true)
+        }
+        if (cmp != 0) return cmp
+    }
+    return partsA.size.compareTo(partsB.size)
+}
+
 data class SyncStatus(
     val isOnline: Boolean = true,
     val fromCache: Boolean = false,
@@ -433,14 +519,37 @@ data class SyncStatus(
         }
 }
 
+private fun formatIndianGrouping(integerDigits: String): String {
+    if (integerDigits.length <= 3) return integerDigits
+    val last3 = integerDigits.takeLast(3)
+    val rest = integerDigits.dropLast(3)
+    val groupedRest = rest.reversed().chunked(2).joinToString(",").reversed()
+    return "$groupedRest,$last3"
+}
+
 fun formatMoney(amount: Double, symbol: String = "₹", includeDecimals: Boolean = true): String {
-    val absVal = abs(amount)
-    val formatted = if (!includeDecimals && absVal % 1.0 == 0.0) {
-        DecimalFormat("#,##0").format(absVal)
+    val safe = if (amount.isFinite()) amount else 0.0
+    val cents = (safe * 100.0).roundToLong()
+    val isNegative = cents < 0L
+    val absCents = abs(cents)
+    val whole = absCents / 100L
+    val frac = absCents % 100L
+
+    val useIndian = symbol == "₹"
+    val wholeStr = if (useIndian) {
+        formatIndianGrouping(whole.toString())
     } else {
-        DecimalFormat("#,##0.00").format(absVal)
+        DecimalFormat("#,##0", DecimalFormatSymbols(Locale.US)).format(whole)
     }
-    return if (amount < 0) "-$symbol$formatted" else "$symbol$formatted"
+
+    val formatted = if (!includeDecimals && frac == 0L) {
+        wholeStr
+    } else {
+        val fracStr = frac.toString().padStart(2, '0')
+        "$wholeStr.$fracStr"
+    }
+    val prefix = symbol.ifBlank { "₹" }
+    return if (isNegative) "-$prefix$formatted" else "$prefix$formatted"
 }
 
 fun formatElapsedTime(sinceMillis: Long, nowMillis: Long = System.currentTimeMillis()): String {

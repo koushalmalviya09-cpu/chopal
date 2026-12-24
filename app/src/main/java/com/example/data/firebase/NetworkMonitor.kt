@@ -25,7 +25,7 @@ fun observeNetworkConnectivity(context: Context): Flow<Boolean> = callbackFlow {
 
     val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            trySend(true)
+            trySend(checkOnline())
         }
 
         override fun onLost(network: Network) {

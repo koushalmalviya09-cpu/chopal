@@ -29,6 +29,7 @@ import com.example.data.model.DiningTable
 import com.example.data.model.MenuCategory
 import com.example.data.model.MenuItem
 import com.example.data.model.PrepStation
+import com.example.data.model.sanitizeDecimalInput
 import com.example.ui.theme.CharcoalCard
 import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.InkSecondary
@@ -41,9 +42,9 @@ fun CategoryEditorDialog(
     onDelete: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    var name by remember { mutableStateOf(existing?.name ?: "") }
-    var station by remember { mutableStateOf(existing?.prepStation ?: PrepStation.KITCHEN.name) }
-    var sortText by remember { mutableStateOf((existing?.sortOrder ?: defaultSortOrder).toString()) }
+    var name by remember(existing?.id) { mutableStateOf(existing?.name ?: "") }
+    var station by remember(existing?.id) { mutableStateOf(existing?.prepStation ?: PrepStation.KITCHEN.name) }
+    var sortText by remember(existing?.id) { mutableStateOf((existing?.sortOrder ?: defaultSortOrder).toString()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -85,7 +86,8 @@ fun CategoryEditorDialog(
             Button(
                 enabled = name.isNotBlank(),
                 onClick = {
-                    onSave(existing?.id, name, station, sortText.toLongOrNull() ?: defaultSortOrder)
+                    val safeSort = (sortText.toLongOrNull() ?: defaultSortOrder).coerceIn(0L, 1000L)
+                    onSave(existing?.id, name.trim(), station, safeSort)
                     onDismiss()
                 }
             ) { Text("Save") }
@@ -126,17 +128,25 @@ fun MenuItemEditorDialog(
     onDelete: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    var name by remember { mutableStateOf(existing?.name ?: "") }
-    var categoryId by remember { mutableStateOf(existing?.categoryId ?: categories.firstOrNull()?.id.orEmpty()) }
-    var description by remember { mutableStateOf(existing?.description ?: "") }
-    var priceStr by remember { mutableStateOf(existing?.price?.toString()?.removeSuffix(".0") ?: "") }
-    var halfPriceStr by remember {
+    var name by remember(existing?.id) { mutableStateOf(existing?.name ?: "") }
+    var categoryId by remember(existing?.id, categories) {
+        mutableStateOf(
+            existing?.categoryId?.takeIf { id -> categories.any { it.id == id } }
+                ?: categories.firstOrNull()?.id.orEmpty()
+        )
+    }
+    var description by remember(existing?.id) { mutableStateOf(existing?.description ?: "") }
+    var priceStr by remember(existing?.id) { mutableStateOf(existing?.price?.toString()?.removeSuffix(".0") ?: "") }
+    var halfPriceStr by remember(existing?.id) {
         mutableStateOf(if ((existing?.halfPrice ?: 0.0) > 0.0) existing!!.halfPrice.toString().removeSuffix(".0") else "")
     }
-    var veg by remember { mutableStateOf(existing?.veg ?: true) }
-    var available by remember { mutableStateOf(existing?.available ?: true) }
-    var station by remember { mutableStateOf(existing?.prepStation ?: PrepStation.KITCHEN.name) }
-    var modifiersText by remember { mutableStateOf(existing?.modifiers?.joinToString(", ") ?: "") }
+    var veg by remember(existing?.id) { mutableStateOf(existing?.veg ?: true) }
+    var available by remember(existing?.id) { mutableStateOf(existing?.available ?: true) }
+    var station by remember(existing?.id) { mutableStateOf(existing?.prepStation ?: PrepStation.KITCHEN.name) }
+    var modifiersText by remember(existing?.id) { mutableStateOf(existing?.modifiers?.joinToString(", ") ?: "") }
+    val parsedPrice = priceStr.toDoubleOrNull()
+    val parsedHalfPrice = halfPriceStr.toDoubleOrNull() ?: 0.0
+    val halfPriceInvalid = parsedPrice != null && parsedHalfPrice > 0.0 && parsedHalfPrice > parsedPrice
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -170,7 +180,7 @@ fun MenuItemEditorDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = priceStr,
-                        onValueChange = { priceStr = it.filter { c -> c.isDigit() || c == '.' } },
+                        onValueChange = { priceStr = sanitizeDecimalInput(it) },
                         label = { Text("Full ($currency)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
@@ -178,8 +188,12 @@ fun MenuItemEditorDialog(
                     )
                     OutlinedTextField(
                         value = halfPriceStr,
-                        onValueChange = { halfPriceStr = it.filter { c -> c.isDigit() || c == '.' } },
+                        onValueChange = { halfPriceStr = sanitizeDecimalInput(it) },
                         label = { Text("Half ($currency)") },
+                        isError = halfPriceInvalid,
+                        supportingText = if (halfPriceInvalid) {
+                            { Text("Must be ≤ Full price") }
+                        } else null,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
                         modifier = Modifier.weight(1f)
@@ -231,16 +245,16 @@ fun MenuItemEditorDialog(
         },
         confirmButton = {
             Button(
-                enabled = name.isNotBlank() && categoryId.isNotBlank() && (priceStr.toDoubleOrNull() ?: -1.0) >= 0.0,
+                enabled = name.isNotBlank() && categoryId.isNotBlank() && (parsedPrice ?: -1.0) >= 0.0 && !halfPriceInvalid,
                 onClick = {
                     val mods = modifiersText.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                     onSave(
                         existing?.id,
-                        name,
+                        name.trim(),
                         categoryId,
-                        description,
-                        priceStr.toDoubleOrNull() ?: 0.0,
-                        halfPriceStr.toDoubleOrNull() ?: 0.0,
+                        description.trim(),
+                        parsedPrice ?: 0.0,
+                        parsedHalfPrice.coerceAtLeast(0.0),
                         veg,
                         available,
                         station,
@@ -272,10 +286,10 @@ fun TableEditorDialog(
     onDelete: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    var code by remember { mutableStateOf(existing?.code ?: "") }
-    var name by remember { mutableStateOf(existing?.name ?: "") }
-    var zone by remember { mutableStateOf(existing?.zone ?: "Main Hall") }
-    var capStr by remember { mutableStateOf((existing?.capacity ?: 4L).toString()) }
+    var code by remember(existing?.id) { mutableStateOf(existing?.code ?: "") }
+    var name by remember(existing?.id) { mutableStateOf(existing?.name ?: "") }
+    var zone by remember(existing?.id) { mutableStateOf(existing?.zone ?: "Main Hall") }
+    var capStr by remember(existing?.id) { mutableStateOf((existing?.capacity ?: 4L).toString()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -330,7 +344,7 @@ fun TableEditorDialog(
             Button(
                 enabled = code.isNotBlank(),
                 onClick = {
-                    onSave(existing?.id, code, name, zone, (capStr.toLongOrNull() ?: 4L).coerceIn(1L, 50L))
+                    onSave(existing?.id, code.trim(), name.trim(), zone.trim().ifBlank { "Main Hall" }, (capStr.toLongOrNull() ?: 4L).coerceIn(1L, 50L))
                     onDismiss()
                 }
             ) { Text("Save") }
