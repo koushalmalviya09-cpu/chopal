@@ -1,0 +1,196 @@
+{
+  "entities": {
+    "RestaurantConfig": {
+      "title": "RestaurantConfig",
+      "description": "Restaurant profile, website URL, INR/GST tax settings, Bluetooth ESC/POS thermal printer settings, appearance preferences, and sequence counters.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "restaurantName": { "type": "string" },
+        "tagline": { "type": "string" },
+        "address": { "type": "string" },
+        "phone": { "type": "string" },
+        "gstin": { "type": "string" },
+        "fssai": { "type": "string" },
+        "websiteUrl": { "type": "string" },
+        "invoiceFooter": { "type": "string" },
+        "currencySymbol": { "type": "string" },
+        "gstRatePercent": { "type": "number" },
+        "gstInclusive": { "type": "boolean" },
+        "serviceChargePercent": { "type": "number" },
+        "packingCharge": { "type": "number" },
+        "roundOffEnabled": { "type": "boolean" },
+        "discountPresets": { "type": "array" },
+        "acceptCash": { "type": "boolean" },
+        "acceptUpi": { "type": "boolean" },
+        "acceptCard": { "type": "boolean" },
+        "kotPrinterName": { "type": "string" },
+        "kotPrinterAddress": { "type": "string" },
+        "billPrinterName": { "type": "string" },
+        "billPrinterAddress": { "type": "string" },
+        "separatePrinters": { "type": "boolean" },
+        "paperWidthMm": { "type": "integer" },
+        "printCopies": { "type": "integer" },
+        "autoCut": { "type": "boolean" },
+        "openCashDrawer": { "type": "boolean" },
+        "showGstBreakdown": { "type": "boolean" },
+        "showFssai": { "type": "boolean" },
+        "showWebsiteUrl": { "type": "boolean" },
+        "showKotNotes": { "type": "boolean" },
+        "accentKey": { "type": "string", "enum": ["AMBER", "CORAL", "EMERALD"] },
+        "gridDensity": { "type": "string", "enum": ["COMPACT", "COMFORTABLE"] },
+        "hapticEnabled": { "type": "boolean" },
+        "soundEnabled": { "type": "boolean" },
+        "nextOrderSeq": { "type": "integer" },
+        "nextKotSeq": { "type": "integer" },
+        "nextBillSeq": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "restaurantName", "currencySymbol", "gstRatePercent", "paperWidthMm", "accentKey", "gridDensity", "createdAt", "updatedAt"]
+    },
+    "MenuCategory": {
+      "title": "MenuCategory",
+      "description": "Menu grouping category and kitchen prep station.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "sortOrder": { "type": "integer" },
+        "prepStation": { "type": "string", "enum": ["TANDOOR", "KITCHEN", "BEVERAGES"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "sortOrder", "prepStation", "createdAt", "updatedAt"]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "Editable restaurant dish with INR pricing, veg flag, station, and modifiers.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "description": { "type": "string" },
+        "price": { "type": "number" },
+        "halfPrice": { "type": "number" },
+        "veg": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "prepStation": { "type": "string", "enum": ["TANDOOR", "KITCHEN", "BEVERAGES"] },
+        "modifiers": { "type": "array" },
+        "sortOrder": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "categoryId", "price", "veg", "available", "prepStation", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "DiningTable": {
+      "title": "DiningTable",
+      "description": "Restaurant dining table with zone, capacity, live status, and active order link.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "name": { "type": "string" },
+        "zone": { "type": "string" },
+        "capacity": { "type": "integer" },
+        "status": { "type": "string", "enum": ["AVAILABLE", "OCCUPIED", "BILLED", "RESERVED"] },
+        "guests": { "type": "integer" },
+        "activeOrderId": { "type": "string" },
+        "occupiedSinceMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "name", "zone", "capacity", "status", "guests", "createdAt", "updatedAt"]
+    },
+    "RestaurantOrder": {
+      "title": "RestaurantOrder",
+      "description": "Active or completed restaurant order with line items, KOT batches, and computed GST totals.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "integer" },
+        "orderType": { "type": "string", "enum": ["DINE_IN", "TAKEAWAY", "DELIVERY", "WEBSITE"] },
+        "status": { "type": "string", "enum": ["OPEN", "PREPARING", "READY", "BILLED", "SETTLED", "CANCELLED"] },
+        "tableId": { "type": "string" },
+        "tableCode": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "externalRef": { "type": "string" },
+        "items": { "type": "array" },
+        "kotBatches": { "type": "array" },
+        "discountType": { "type": "string", "enum": ["NONE", "PERCENT", "FLAT"] },
+        "discountValue": { "type": "number" },
+        "packingChargeApplied": { "type": "number" },
+        "serviceChargeApplied": { "type": "number" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "taxableAmount": { "type": "number" },
+        "cgstAmount": { "type": "number" },
+        "sgstAmount": { "type": "number" },
+        "roundOffAmount": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "notes": { "type": "string" },
+        "billNumber": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderNumber", "orderType", "status", "items", "kotBatches", "discountType", "subtotal", "grandTotal", "createdAt", "updatedAt"]
+    },
+    "SettledBill": {
+      "title": "SettledBill",
+      "description": "Immutable GST invoice snapshot for settled orders, payment split, sales reporting, and void audit.",
+      "type": "object",
+      "properties": {
+        "billNumber": { "type": "string" },
+        "orderId": { "type": "string" },
+        "orderNumber": { "type": "integer" },
+        "orderType": { "type": "string", "enum": ["DINE_IN", "TAKEAWAY", "DELIVERY", "WEBSITE"] },
+        "tableCode": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "itemCount": { "type": "integer" },
+        "itemsSummary": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "packingCharge": { "type": "number" },
+        "serviceCharge": { "type": "number" },
+        "cgstAmount": { "type": "number" },
+        "sgstAmount": { "type": "number" },
+        "roundOffAmount": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "paymentMode": { "type": "string", "enum": ["CASH", "UPI", "CARD", "SPLIT"] },
+        "cashPaid": { "type": "number" },
+        "upiPaid": { "type": "number" },
+        "cardPaid": { "type": "number" },
+        "status": { "type": "string", "enum": ["PAID", "VOID"] },
+        "voidReason": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["billNumber", "orderId", "orderNumber", "orderType", "itemCount", "itemsSummary", "subtotal", "grandTotal", "paymentMode", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/restaurants/{userId}": {
+      "schema": { "$ref": "#/entities/RestaurantConfig" },
+      "description": "Restaurant profile, tax, website URL, and thermal printer configuration owned by userId."
+    },
+    "/restaurants/{userId}/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/MenuCategory" },
+      "description": "Menu categories for the restaurant."
+    },
+    "/restaurants/{userId}/menu_items/{itemId}": {
+      "schema": { "$ref": "#/entities/MenuItem" },
+      "description": "Menu dishes with prices, veg flags, modifiers, and availability."
+    },
+    "/restaurants/{userId}/tables/{tableId}": {
+      "schema": { "$ref": "#/entities/DiningTable" },
+      "description": "Dining tables and live occupancy status."
+    },
+    "/restaurants/{userId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/RestaurantOrder" },
+      "description": "Active and completed orders with delta KOT history."
+    },
+    "/restaurants/{userId}/bills/{billId}": {
+      "schema": { "$ref": "#/entities/SettledBill" },
+      "description": "Settled GST invoices for sales reports and reprints."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Chopal POS",
+  "description": "Restaurant POS, table management, website order logging, Bluetooth thermal KOT & GST billing with real-time cloud sync and offline support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

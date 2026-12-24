@@ -1,0 +1,287 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptNumber(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptInt(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data) || (data[field] is bool);
+    }
+
+    function isValidRestaurantConfig(data, userId) {
+      return data.userId == userId &&
+        data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 80 &&
+        isOptString(data, 'tagline', 120) &&
+        isOptString(data, 'address', 240) &&
+        isOptString(data, 'phone', 40) &&
+        isOptString(data, 'gstin', 32) &&
+        isOptString(data, 'fssai', 32) &&
+        isOptString(data, 'websiteUrl', 240) &&
+        isOptString(data, 'invoiceFooter', 200) &&
+        data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 8 &&
+        data.gstRatePercent is number && data.gstRatePercent >= 0 && data.gstRatePercent <= 40 &&
+        isOptBool(data, 'gstInclusive') &&
+        isOptNumber(data, 'serviceChargePercent', 0, 30) &&
+        isOptNumber(data, 'packingCharge', 0, 5000) &&
+        isOptBool(data, 'roundOffEnabled') &&
+        (!('discountPresets' in data) || (data.discountPresets is list && data.discountPresets.size() <= 10)) &&
+        isOptBool(data, 'acceptCash') &&
+        isOptBool(data, 'acceptUpi') &&
+        isOptBool(data, 'acceptCard') &&
+        isOptString(data, 'kotPrinterName', 100) &&
+        isOptString(data, 'kotPrinterAddress', 40) &&
+        isOptString(data, 'billPrinterName', 100) &&
+        isOptString(data, 'billPrinterAddress', 40) &&
+        isOptBool(data, 'separatePrinters') &&
+        data.paperWidthMm is int && (data.paperWidthMm == 58 || data.paperWidthMm == 80) &&
+        isOptInt(data, 'printCopies', 1, 5) &&
+        isOptBool(data, 'autoCut') &&
+        isOptBool(data, 'openCashDrawer') &&
+        isOptBool(data, 'showGstBreakdown') &&
+        isOptBool(data, 'showFssai') &&
+        isOptBool(data, 'showWebsiteUrl') &&
+        isOptBool(data, 'showKotNotes') &&
+        data.accentKey in ['AMBER', 'CORAL', 'EMERALD'] &&
+        data.gridDensity in ['COMPACT', 'COMFORTABLE'] &&
+        isOptBool(data, 'hapticEnabled') &&
+        isOptBool(data, 'soundEnabled') &&
+        isOptInt(data, 'nextOrderSeq', 1, 9999999) &&
+        isOptInt(data, 'nextKotSeq', 1, 9999999) &&
+        isOptInt(data, 'nextBillSeq', 1, 9999999) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCategory(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 1000 &&
+        data.prepStation in ['TANDOOR', 'KITCHEN', 'BEVERAGES'] &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMenuItem(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.categoryId is string && data.categoryId.size() >= 1 && data.categoryId.size() <= 128 &&
+        isOptString(data, 'description', 280) &&
+        data.price is number && data.price >= 0 && data.price <= 100000 &&
+        isOptNumber(data, 'halfPrice', 0, 100000) &&
+        data.veg is bool &&
+        data.available is bool &&
+        data.prepStation in ['TANDOOR', 'KITCHEN', 'BEVERAGES'] &&
+        (!('modifiers' in data) || (data.modifiers is list && data.modifiers.size() <= 20 && (data.modifiers.size() == 0 || data.modifiers[0] is string))) &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTable(data) {
+      return data.code is string && data.code.size() >= 1 && data.code.size() <= 20 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.zone is string && data.zone.size() >= 1 && data.zone.size() <= 50 &&
+        data.capacity is int && data.capacity >= 1 && data.capacity <= 50 &&
+        data.status in ['AVAILABLE', 'OCCUPIED', 'BILLED', 'RESERVED'] &&
+        data.guests is int && data.guests >= 0 && data.guests <= 60 &&
+        isOptString(data, 'activeOrderId', 128) &&
+        isOptInt(data, 'occupiedSinceMillis', 0, 9999999999999) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidOrder(data) {
+      return data.orderNumber is int && data.orderNumber >= 1 && data.orderNumber <= 9999999 &&
+        data.orderType in ['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'WEBSITE'] &&
+        data.status in ['OPEN', 'PREPARING', 'READY', 'BILLED', 'SETTLED', 'CANCELLED'] &&
+        isOptString(data, 'tableId', 128) &&
+        isOptString(data, 'tableCode', 20) &&
+        isOptString(data, 'customerName', 100) &&
+        isOptString(data, 'customerPhone', 40) &&
+        isOptString(data, 'externalRef', 80) &&
+        data.items is list && data.items.size() <= 100 &&
+        data.kotBatches is list && data.kotBatches.size() <= 50 &&
+        data.discountType in ['NONE', 'PERCENT', 'FLAT'] &&
+        isOptNumber(data, 'discountValue', 0, 1000000) &&
+        isOptNumber(data, 'packingChargeApplied', 0, 50000) &&
+        isOptNumber(data, 'serviceChargeApplied', 0, 50000) &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 5000000 &&
+        isOptNumber(data, 'discountAmount', 0, 5000000) &&
+        isOptNumber(data, 'taxableAmount', 0, 5000000) &&
+        isOptNumber(data, 'cgstAmount', 0, 2000000) &&
+        isOptNumber(data, 'sgstAmount', 0, 2000000) &&
+        isOptNumber(data, 'roundOffAmount', -10, 10) &&
+        data.grandTotal is number && data.grandTotal >= 0 && data.grandTotal <= 10000000 &&
+        isOptString(data, 'notes', 300) &&
+        isOptString(data, 'billNumber', 60) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidBill(data) {
+      return data.billNumber is string && data.billNumber.size() >= 1 && data.billNumber.size() <= 60 &&
+        data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 128 &&
+        data.orderNumber is int && data.orderNumber >= 1 && data.orderNumber <= 9999999 &&
+        data.orderType in ['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'WEBSITE'] &&
+        isOptString(data, 'tableCode', 20) &&
+        isOptString(data, 'customerName', 100) &&
+        isOptString(data, 'customerPhone', 40) &&
+        data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 1000 &&
+        data.itemsSummary is list && data.itemsSummary.size() <= 100 &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 5000000 &&
+        isOptNumber(data, 'discountAmount', 0, 5000000) &&
+        isOptNumber(data, 'packingCharge', 0, 50000) &&
+        isOptNumber(data, 'serviceCharge', 0, 50000) &&
+        isOptNumber(data, 'cgstAmount', 0, 2000000) &&
+        isOptNumber(data, 'sgstAmount', 0, 2000000) &&
+        isOptNumber(data, 'roundOffAmount', -10, 10) &&
+        data.grandTotal is number && data.grandTotal >= 0 && data.grandTotal <= 10000000 &&
+        data.paymentMode in ['CASH', 'UPI', 'CARD', 'SPLIT'] &&
+        isOptNumber(data, 'cashPaid', 0, 10000000) &&
+        isOptNumber(data, 'upiPaid', 0, 10000000) &&
+        isOptNumber(data, 'cardPaid', 0, 10000000) &&
+        data.status in ['PAID', 'VOID'] &&
+        isOptString(data, 'voidReason', 200) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /restaurants/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) && isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'restaurantName', 'currencySymbol', 'gstRatePercent', 'paperWidthMm', 'accentKey', 'gridDensity', 'createdAt', 'updatedAt']) &&
+        isValidRestaurantConfig(incoming(), userId);
+
+      allow update: if isOwner(userId) && isValidId(userId) &&
+        isValidRestaurantConfig(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt;
+
+      allow delete: if false;
+
+      match /categories/{categoryId} {
+        allow get: if isOwner(userId) && isValidId(categoryId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(categoryId) &&
+          incoming().keys().hasAll(['name', 'sortOrder', 'prepStation', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['name', 'sortOrder', 'prepStation', 'createdAt', 'updatedAt']) &&
+          isValidCategory(incoming());
+
+        allow update: if isOwner(userId) && isValidId(categoryId) &&
+          isValidCategory(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sortOrder', 'prepStation', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(categoryId);
+      }
+
+      match /menu_items/{itemId} {
+        allow get: if isOwner(userId) && isValidId(itemId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(itemId) &&
+          incoming().keys().hasAll(['name', 'categoryId', 'price', 'veg', 'available', 'prepStation', 'sortOrder', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['name', 'categoryId', 'description', 'price', 'halfPrice', 'veg', 'available', 'prepStation', 'modifiers', 'sortOrder', 'createdAt', 'updatedAt']) &&
+          isValidMenuItem(incoming());
+
+        allow update: if isOwner(userId) && isValidId(itemId) &&
+          isValidMenuItem(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'categoryId', 'description', 'price', 'halfPrice', 'veg', 'available', 'prepStation', 'modifiers', 'sortOrder', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(itemId);
+      }
+
+      match /tables/{tableId} {
+        allow get: if isOwner(userId) && isValidId(tableId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(tableId) &&
+          incoming().keys().hasAll(['code', 'name', 'zone', 'capacity', 'status', 'guests', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['code', 'name', 'zone', 'capacity', 'status', 'guests', 'activeOrderId', 'occupiedSinceMillis', 'createdAt', 'updatedAt']) &&
+          isValidTable(incoming());
+
+        allow update: if isOwner(userId) && isValidId(tableId) &&
+          isValidTable(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'zone', 'capacity', 'status', 'guests', 'activeOrderId', 'occupiedSinceMillis', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(tableId);
+      }
+
+      match /orders/{orderId} {
+        allow get: if isOwner(userId) && isValidId(orderId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(orderId) &&
+          incoming().keys().hasAll(['orderNumber', 'orderType', 'status', 'items', 'kotBatches', 'discountType', 'subtotal', 'grandTotal', 'createdAt', 'updatedAt']) &&
+          isValidOrder(incoming());
+
+        allow update: if isOwner(userId) && isValidId(orderId) &&
+          isValidOrder(incoming()) &&
+          existing().status != 'SETTLED' &&
+          existing().status != 'CANCELLED' &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().orderNumber == existing().orderNumber &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['orderType', 'status', 'tableId', 'tableCode', 'customerName', 'customerPhone', 'externalRef', 'items', 'kotBatches', 'discountType', 'discountValue', 'packingChargeApplied', 'serviceChargeApplied', 'subtotal', 'discountAmount', 'taxableAmount', 'cgstAmount', 'sgstAmount', 'roundOffAmount', 'grandTotal', 'notes', 'billNumber', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(orderId) && existing().status == 'OPEN' && existing().kotBatches.size() == 0;
+      }
+
+      match /bills/{billId} {
+        allow get: if isOwner(userId) && isValidId(billId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(billId) &&
+          incoming().keys().hasAll(['billNumber', 'orderId', 'orderNumber', 'orderType', 'itemCount', 'itemsSummary', 'subtotal', 'grandTotal', 'paymentMode', 'status', 'createdAt', 'updatedAt']) &&
+          isValidBill(incoming());
+
+        allow update: if isOwner(userId) && isValidId(billId) &&
+          isValidBill(incoming()) &&
+          existing().status == 'PAID' &&
+          incoming().status == 'VOID' &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().billNumber == existing().billNumber &&
+          incoming().grandTotal == existing().grandTotal &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'updatedAt']);
+
+        allow delete: if false;
+      }
+    }
+  }
+}
