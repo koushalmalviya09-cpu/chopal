@@ -37,10 +37,10 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            echo "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             echo "Wrote app/google-services.json from GitHub Secret."
           elif [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json is missing from the repo. Using a CI placeholder so the APK compiles; add your real google-services.json secret/file for Google Sign-In & Firestore sync."
+            echo "::warning::app/google-services.json is missing from the repo. Using a CI placeholder so the APK compiles; add GOOGLE_SERVICES_JSON secret for Google Sign-In & Firestore sync."
             cat << 'EOF' > app/google-services.json
           {
             "project_info": {
@@ -72,6 +72,11 @@ jobs:
           }
           EOF
           fi
+          if grep -q "chopal-ci-placeholder" app/google-services.json; then
+            echo "::error::Using PLACEHOLDER google-services.json — Google Sign-In will NOT work on this APK."
+          else
+            echo "OK: Using real google-services.json (project verified)."
+          fi
 
       - name: Prepare debug signing keystore in CI runner
         env:
@@ -80,10 +85,10 @@ jobs:
           if [ -f debug.keystore ]; then
             echo "Using existing debug.keystore."
           elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
-            echo "Decoded debug.keystore from GitHub Secret."
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 -d > debug.keystore
+            echo "Decoded debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64."
           elif [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+            tr -d ' \t\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
             echo "Decoded debug.keystore from debug.keystore.base64."
           else
             echo "::warning::debug.keystore.base64 is missing. Generating a temporary keystore; Google Sign-In will fail unless this SHA-1 is added in Firebase."
@@ -96,6 +101,14 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          ACTUAL_SHA1="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -m1 'SHA1:' | awk '{print $2}')"
+          echo "APK signing SHA-1: $ACTUAL_SHA1"
+          EXPECTED_SHA1="AC:A6:D8:E5:64:26:2E:7C:57:50:B4:BA:D7:26:62:B4:F1:1A:E9:A0"
+          if [ "$ACTUAL_SHA1" = "$EXPECTED_SHA1" ]; then
+            echo "OK: SHA-1 matches Firebase config."
+          else
+            echo "::warning::SHA-1 mismatch! Expected $EXPECTED_SHA1 for Google Sign-In."
           fi
 
       - name: Set up Gradle
