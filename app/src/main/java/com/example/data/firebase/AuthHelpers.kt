@@ -51,6 +51,10 @@ fun attemptAutoSignIn(
         onUnauthenticated()
         return
     }
+    if (clientId.isBlank() || clientId.contains("placeholder", ignoreCase = true)) {
+        onUnauthenticated()
+        return
+    }
     val googleIdOption = GetGoogleIdOption.Builder()
         .setFilterByAuthorizedAccounts(true)
         .setServerClientId(clientId)
@@ -93,6 +97,10 @@ fun onGoogleSignInClicked(
         context.getString(R.string.default_web_client_id)
     } catch (_: Exception) {
         onAuthError("Google Sign-In configuration missing.")
+        return
+    }
+    if (clientId.isBlank() || clientId.contains("placeholder", ignoreCase = true)) {
+        onAuthError("This APK was built with a placeholder google-services.json. Add your real app/google-services.json (or GOOGLE_SERVICES_JSON GitHub secret) and rebuild.")
         return
     }
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
