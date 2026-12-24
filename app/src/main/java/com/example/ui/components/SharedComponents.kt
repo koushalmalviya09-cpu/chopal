@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.ReceiptLong
@@ -147,6 +148,7 @@ fun ChopalTopBar(
 @Composable
 fun SyncStatusPill(syncStatus: SyncStatus) {
     val (color, icon) = when {
+        syncStatus.isLocalOnly -> OnlineGreen to Icons.Rounded.PhoneAndroid
         !syncStatus.isOnline -> OfflineAmber to Icons.Rounded.CloudOff
         syncStatus.hasPendingWrites -> MaterialTheme.colorScheme.primary to Icons.Rounded.Sync
         else -> OnlineGreen to Icons.Rounded.CloudDone

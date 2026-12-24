@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.local.LicenseManager
 import com.example.data.model.DiscountType
 import com.example.data.model.OrderCalculator
 import com.example.data.model.OrderLineItem
@@ -198,6 +199,25 @@ class ChopalPosLogicTest {
         val ascii = String(bill.escPosBytes, Charsets.US_ASCII)
         assertTrue(ascii.contains("EUR "))
         assertFalse(ascii.contains("Rs."))
+    }
+
+    @Test
+    fun licenseManager_verifiesActivationCodeAcrossFormattingVariants() {
+        val deviceCode = "CHOP-12AB-34CD"
+        val expected = LicenseManager.expectedActivationCode(deviceCode)
+        assertEquals(9, expected.length)
+        assertEquals('-', expected[4])
+
+        assertTrue(LicenseManager.verifyActivationCode(deviceCode, expected))
+        assertTrue(LicenseManager.verifyActivationCode(deviceCode, expected.lowercase()))
+        assertTrue(LicenseManager.verifyActivationCode(deviceCode, expected.replace("-", "")))
+        assertTrue(LicenseManager.verifyActivationCode(deviceCode, "  ${expected.replace("-", " ")}  "))
+        assertTrue(LicenseManager.verifyActivationCode("chop-12ab-34cd", expected))
+
+        assertFalse(LicenseManager.verifyActivationCode(deviceCode, ""))
+        assertFalse(LicenseManager.verifyActivationCode(deviceCode, "ABCD-1234"))
+        assertFalse(LicenseManager.verifyActivationCode("CHOP-99ZZ-00YY", expected))
+        assertFalse(LicenseManager.verifyActivationCode(deviceCode, expected + "A"))
     }
 
     private fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {

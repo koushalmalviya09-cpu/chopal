@@ -42,36 +42,31 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.data.firebase.ChopalRepository
 import com.example.data.firebase.observeNetworkConnectivity
-import com.example.data.firebase.signOutUser
+import com.example.data.local.ChopalDatabase
+import com.example.data.local.ChopalLocalRepository
+import com.example.data.local.LicenseManager
 import com.example.data.model.OrderStatus
 import com.example.data.model.OrderType
+import com.example.data.model.UiState
 import com.example.data.printer.BluetoothPrinterManager
 import com.example.ui.components.ChopalBottomBar
 import com.example.ui.components.ChopalTopBar
 import com.example.ui.components.TicketPreviewDialog
-import com.example.ui.screens.AuthScreen
+import com.example.ui.screens.LicenseGateScreen
 import com.example.ui.screens.OrdersScreen
 import com.example.ui.screens.PosScreen
 import com.example.ui.screens.SalesScreen
@@ -82,10 +77,6 @@ import com.example.ui.theme.CharcoalSurface
 import com.example.ui.theme.ChopalTheme
 import com.example.viewmodel.AppDestination
 import com.example.viewmodel.ChopalViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,62 +93,74 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun ChopalRootApp() {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-        }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
-    }
-
-    val user = currentUser
-    if (user == null) {
-        ChopalTheme(accentKey = "AMBER") {
-            AuthScreen(
-                onAuthSuccess = { currentUser = Firebase.auth.currentUser }
-            )
-        }
-    } else {
-        val uid = user.uid
-        key(uid) {
-            ChopalAuthenticatedShell(
-                currentUserId = uid,
-                userEmail = user.email ?: "Chopal Account"
-            )
-        }
-    }
-}
-
-@Composable
-private fun ChopalAuthenticatedShell(
-    currentUserId: String,
-    userEmail: String
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-    val snackbarHostState = remember { SnackbarHostState() }
-
     val vm: ChopalViewModel = viewModel(
-        key = currentUserId,
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
+                val db = ChopalDatabase.getInstance(app)
+                val deviceCode = LicenseManager.getDeviceCode(app)
                 ChopalViewModel(
-                    repository = ChopalRepository(db),
+                    repository = ChopalLocalRepository(db),
                     printerManager = BluetoothPrinterManager(app),
-                    currentUserId = currentUserId,
+                    deviceCode = deviceCode,
                     networkOnlineFlow = observeNetworkConnectivity(app)
                 )
             }
         }
     )
 
+    val licenseUiState by vm.licenseUiState.collectAsStateWithLifecycle()
+    val config by vm.config.collectAsStateWithLifecycle()
+    val isBusy by vm.isBusy.collectAsStateWithLifecycle()
+
+    when (val state = licenseUiState) {
+        is UiState.Loading -> {
+            ChopalTheme(accentKey = "AMBER") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(CharcoalCanvas),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.size(12.dp))
+                        Text("Opening Chopal POS...", color = Color.LightGray)
+                    }
+                }
+            }
+        }
+        is UiState.Error -> {
+            ChopalTheme(accentKey = "AMBER") {
+                LicenseGateScreen(
+                    deviceCode = vm.deviceCode,
+                    isBusy = isBusy,
+                    onActivate = vm::activateLicense
+                )
+            }
+        }
+        is UiState.Success -> {
+            val isActivated = state.data?.activated == true
+            if (!isActivated) {
+                ChopalTheme(accentKey = config.accentKey) {
+                    LicenseGateScreen(
+                        deviceCode = vm.deviceCode,
+                        isBusy = isBusy,
+                        onActivate = vm::activateLicense
+                    )
+                }
+            } else {
+                ChopalPosShell(vm = vm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChopalPosShell(vm: ChopalViewModel) {
+    val snackbarHostState = remember { SnackbarHostState() }
     val destination by vm.destination.collectAsStateWithLifecycle()
     val config by vm.config.collectAsStateWithLifecycle()
     val categories by vm.categories.collectAsStateWithLifecycle()
@@ -277,7 +280,7 @@ private fun ChopalAuthenticatedShell(
                             ) {
                                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.size(12.dp))
-                                Text("Syncing Chopal POS...", color = Color.LightGray)
+                                Text("Loading Chopal POS...", color = Color.LightGray)
                             }
                         } else {
                             when (destination) {
@@ -338,7 +341,7 @@ private fun ChopalAuthenticatedShell(
                                     pairedPrinters = pairedPrinters,
                                     printerStatusMessage = printerMsg,
                                     syncStatus = syncStatus,
-                                    userEmail = userEmail,
+                                    deviceCode = vm.deviceCode,
                                     requiredBluetoothPermissions = vm.requiredBluetoothPermissions(),
                                     onUpdateConfig = vm::updateConfig,
                                     onSaveCategory = vm::saveCategory,
@@ -352,9 +355,7 @@ private fun ChopalAuthenticatedShell(
                                     onRefreshPrinters = vm::refreshPairedPrinters,
                                     onTestKot = vm::testPrintKot,
                                     onTestBill = vm::testPrintBill,
-                                    onSignOut = {
-                                        signOutUser(credentialManager, scope)
-                                    }
+                                    onLockApp = vm::lockApp
                                 )
                             }
                         }

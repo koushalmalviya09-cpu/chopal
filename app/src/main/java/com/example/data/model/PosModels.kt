@@ -508,10 +508,12 @@ fun naturalCodeComparator(a: String, b: String): Int {
 data class SyncStatus(
     val isOnline: Boolean = true,
     val fromCache: Boolean = false,
-    val hasPendingWrites: Boolean = false
+    val hasPendingWrites: Boolean = false,
+    val isLocalOnly: Boolean = true
 ) {
     val label: String
         get() = when {
+            isLocalOnly -> "On-Device"
             !isOnline && hasPendingWrites -> "Offline • Queued"
             !isOnline -> "Offline Mode"
             hasPendingWrites -> "Syncing..."

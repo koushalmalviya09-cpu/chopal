@@ -40,12 +40,12 @@ jobs:
             printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             echo "Wrote app/google-services.json from GitHub Secret."
           elif [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json is missing from the repo. Using a CI placeholder so the APK compiles; add GOOGLE_SERVICES_JSON secret for Google Sign-In & Firestore sync."
+            echo "app/google-services.json missing — writing minimal placeholder for Gradle plugin (not used at runtime; app runs offline)."
             cat << 'EOF' > app/google-services.json
           {
             "project_info": {
               "project_number": "000000000000",
-              "project_id": "chopal-ci-placeholder"
+              "project_id": "chopal-offline"
             },
             "client": [
               {
@@ -55,15 +55,10 @@ jobs:
                     "package_name": "com.aistudio.chopalpos.kmrtvq"
                   }
                 },
-                "oauth_client": [
-                  {
-                    "client_id": "000000000000-placeholder.apps.googleusercontent.com",
-                    "client_type": 3
-                  }
-                ],
+                "oauth_client": [],
                 "api_key": [
                   {
-                    "current_key": "CI_PLACEHOLDER_KEY"
+                    "current_key": "OFFLINE_MODE"
                   }
                 ]
               }
@@ -72,11 +67,7 @@ jobs:
           }
           EOF
           fi
-          if grep -q "chopal-ci-placeholder" app/google-services.json; then
-            echo "::error::Using PLACEHOLDER google-services.json — Google Sign-In will NOT work on this APK."
-          else
-            echo "OK: Using real google-services.json (project verified)."
-          fi
+          echo "OK: Ready to build offline Chopal POS APK (no Google Sign-In required)."
 
       - name: Prepare debug signing keystore in CI runner
         env:
@@ -91,7 +82,7 @@ jobs:
             tr -d ' \t\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
             echo "Decoded debug.keystore from debug.keystore.base64."
           else
-            echo "::warning::debug.keystore.base64 is missing. Generating a temporary keystore; Google Sign-In will fail unless this SHA-1 is added in Firebase."
+            echo "Generating temporary debug keystore for CI APK signing (sign-in removed, works on any Android phone)."
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -alias androiddebugkey \
@@ -104,12 +95,6 @@ jobs:
           fi
           ACTUAL_SHA1="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -m1 'SHA1:' | awk '{print $2}')"
           echo "APK signing SHA-1: $ACTUAL_SHA1"
-          EXPECTED_SHA1="AC:A6:D8:E5:64:26:2E:7C:57:50:B4:BA:D7:26:62:B4:F1:1A:E9:A0"
-          if [ "$ACTUAL_SHA1" = "$EXPECTED_SHA1" ]; then
-            echo "OK: SHA-1 matches Firebase config."
-          else
-            echo "::warning::SHA-1 mismatch! Expected $EXPECTED_SHA1 for Google Sign-In."
-          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

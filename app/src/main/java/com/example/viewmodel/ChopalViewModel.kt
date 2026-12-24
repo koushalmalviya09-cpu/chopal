@@ -2,9 +2,10 @@ package com.example.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.firebase.ChopalRepository
-import com.example.data.firebase.ObservedData
-import com.example.data.firebase.SnapshotMeta
+import com.example.data.local.ChopalLocalRepository
+import com.example.data.local.LicenseEntity
+import com.example.data.local.LicenseManager
+import com.example.data.local.ObservedData
 import com.example.data.model.DiningTable
 import com.example.data.model.DiscountType
 import com.example.data.model.KotBatch
@@ -20,13 +21,12 @@ import com.example.data.model.RestaurantOrder
 import com.example.data.model.SettledBill
 import com.example.data.model.SyncStatus
 import com.example.data.model.UiState
+import com.example.data.model.safeFinite
 import com.example.data.printer.BluetoothPrinterManager
 import com.example.data.printer.EscPosFormatter
 import com.example.data.printer.FormattedTicket
 import com.example.data.printer.PairedPrinterDevice
 import com.example.data.printer.PrintResult
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.example.data.model.safeFinite
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -86,9 +86,9 @@ data class TicketPreviewData(
 )
 
 class ChopalViewModel(
-    private val repository: ChopalRepository,
+    private val repository: ChopalLocalRepository,
     private val printerManager: BluetoothPrinterManager,
-    private val currentUserId: String,
+    val deviceCode: String,
     networkOnlineFlow: Flow<Boolean>
 ) : ViewModel() {
 
@@ -115,38 +115,42 @@ class ChopalViewModel(
 
     private val _seedingDone = MutableStateFlow(false)
 
+    val licenseUiState: StateFlow<UiState<LicenseEntity?>> =
+        repository.observeLicense()
+            .toUiStateFlow("Failed to check app activation status")
+
     private val configObserved: StateFlow<UiState<ObservedData<RestaurantConfig?>>> =
-        repository.observeConfig(currentUserId)
+        repository.observeConfig()
             .toUiStateFlow("Failed to load restaurant settings")
 
     private val categoriesObserved: StateFlow<UiState<ObservedData<List<MenuCategory>>>> =
-        repository.observeCategories(currentUserId)
+        repository.observeCategories()
             .toUiStateFlow("Failed to load menu categories")
 
     private val menuObserved: StateFlow<UiState<ObservedData<List<MenuItem>>>> =
-        repository.observeMenuItems(currentUserId)
+        repository.observeMenuItems()
             .toUiStateFlow("Failed to load menu")
 
     private val tablesObserved: StateFlow<UiState<ObservedData<List<DiningTable>>>> =
-        repository.observeTables(currentUserId)
+        repository.observeTables()
             .toUiStateFlow("Failed to load tables")
 
     private val ordersObserved: StateFlow<UiState<ObservedData<List<RestaurantOrder>>>> =
-        repository.observeOrders(currentUserId)
+        repository.observeOrders()
             .toUiStateFlow("Failed to load orders")
 
     private val billsObserved: StateFlow<UiState<ObservedData<List<SettledBill>>>> =
-        repository.observeBills(currentUserId)
+        repository.observeBills()
             .toUiStateFlow("Failed to load sales records")
 
     val config: StateFlow<RestaurantConfig> = configObserved
         .map { state ->
             when (state) {
-                is UiState.Success -> state.data.value ?: RestaurantConfig(userId = currentUserId)
-                else -> RestaurantConfig(userId = currentUserId)
+                is UiState.Success -> state.data.value ?: RestaurantConfig()
+                else -> RestaurantConfig()
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), RestaurantConfig(userId = currentUserId))
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), RestaurantConfig())
 
     val categories: StateFlow<List<MenuCategory>> = categoriesObserved
         .map { if (it is UiState.Success) it.data.value else emptyList() }
@@ -176,53 +180,68 @@ class ChopalViewModel(
         c is UiState.Loading || t is UiState.Loading || m is UiState.Loading
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), true)
 
-    val syncStatus: StateFlow<SyncStatus> = combine(
-        combine(networkOnlineFlow, configObserved, categoriesObserved) { online, c, cat ->
-            Triple(online, c, cat)
-        },
-        combine(menuObserved, tablesObserved, ordersObserved, billsObserved) { m, t, o, b ->
-            listOfNotNull(
-                (m as? UiState.Success)?.data?.meta,
-                (t as? UiState.Success)?.data?.meta,
-                (o as? UiState.Success)?.data?.meta,
-                (b as? UiState.Success)?.data?.meta
+    val syncStatus: StateFlow<SyncStatus> = networkOnlineFlow
+        .map { online ->
+            SyncStatus(
+                isOnline = online,
+                fromCache = false,
+                hasPendingWrites = false,
+                isLocalOnly = true
             )
         }
-    ) { (online, c, cat), metasA ->
-        val metas = metasA + listOfNotNull(
-            (c as? UiState.Success)?.data?.meta,
-            (cat as? UiState.Success)?.data?.meta
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000L),
+            SyncStatus(isOnline = true, fromCache = false, hasPendingWrites = false, isLocalOnly = true)
         )
-        SyncStatus(
-            isOnline = online,
-            fromCache = metas.any { it.fromCache },
-            hasPendingWrites = metas.any { it.hasPendingWrites }
-        )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), SyncStatus())
 
     init {
         viewModelScope.launch {
             if (!_seedingDone.value) {
-                val res = repository.ensureSeeded(currentUserId)
+                val res = repository.ensureSeeded()
                 _seedingDone.value = true
                 res.onFailure {
-                    emitMessage("Sync note: ${it.localizedMessage ?: "Working from local cache"}")
+                    emitMessage("Setup note: ${it.localizedMessage ?: "Failed to initialize local database"}")
                 }
             }
         }
         refreshPairedPrinters()
     }
 
+    fun activateLicense(utrReference: String, enteredCode: String): Boolean {
+        if (!LicenseManager.verifyActivationCode(deviceCode, enteredCode)) {
+            return false
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                repository.activateLicense(deviceCode, utrReference)
+                    .onSuccess { emitMessage("Chopal POS unlocked on this device!") }
+                    .onFailure { emitMessage("Could not save activation: ${it.localizedMessage ?: "Retry"}") }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+        return true
+    }
+
+    fun lockApp() {
+        viewModelScope.launch {
+            repository.deactivateLicense(deviceCode)
+                .onSuccess {
+                    _destination.value = AppDestination.TABLES
+                    emitMessage("App locked. Enter activation code to reopen.")
+                }
+                .onFailure { emitMessage("Could not lock app: ${it.localizedMessage ?: "Retry"}") }
+        }
+    }
+
     private fun <T> Flow<T>.toUiStateFlow(errorFallback: String): StateFlow<UiState<T>> =
         this.map<T, UiState<T>> { UiState.Success(it) }
             .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val root = firestoreError ?: error
-                emitMessage(root.message ?: errorFallback)
-                emit(UiState.Error(root.message ?: errorFallback))
+                if (error is CancellationException) throw error
+                emitMessage(error.message ?: errorFallback)
+                emit(UiState.Error(error.message ?: errorFallback))
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
@@ -486,7 +505,6 @@ class ChopalViewModel(
                 )
 
                 val result = repository.saveOrUpdateOrder(
-                    userId = currentUserId,
                     existingOrderId = currentCart.editingOrderId,
                     previousTableId = currentCart.previousTableId,
                     orderNumber = orderNo,
@@ -562,7 +580,6 @@ class ChopalViewModel(
                 val orderNo = currentCart.orderNumber ?: cfg.nextOrderSeq
 
                 val saveRes = repository.saveOrUpdateOrder(
-                    userId = currentUserId,
                     existingOrderId = currentCart.editingOrderId,
                     previousTableId = currentCart.previousTableId,
                     orderNumber = orderNo,
@@ -853,7 +870,6 @@ class ChopalViewModel(
                 val orderNo = currentCart.orderNumber ?: cfg.nextOrderSeq
 
                 val savedIdRes = repository.saveOrUpdateOrder(
-                    userId = currentUserId,
                     existingOrderId = currentCart.editingOrderId,
                     previousTableId = currentCart.previousTableId,
                     orderNumber = orderNo,
@@ -924,7 +940,7 @@ class ChopalViewModel(
                     }
                     val billNo = "CH-${cfg.nextBillSeq}"
                     val settleRes = repository.settleOrder(
-                        currentUserId, orderSnapshot, billNo, paymentMode, finalCash, finalUpi, finalCard
+                        orderSnapshot, billNo, paymentMode, finalCash, finalUpi, finalCard
                     )
                     settleRes.onSuccess { bill ->
                         _cart.value = CartState(orderType = OrderType.DINE_IN)
@@ -980,7 +996,7 @@ class ChopalViewModel(
                 val finalCash = if (paymentMode == PaymentMode.CASH) order.grandTotal else if (paymentMode == PaymentMode.SPLIT) cashPaid else 0.0
                 val finalUpi = if (paymentMode == PaymentMode.UPI) order.grandTotal else if (paymentMode == PaymentMode.SPLIT) upiPaid else 0.0
                 val finalCard = if (paymentMode == PaymentMode.CARD) order.grandTotal else if (paymentMode == PaymentMode.SPLIT) cardPaid else 0.0
-                val res = repository.settleOrder(currentUserId, order, billNo, paymentMode, finalCash, finalUpi, finalCard)
+                val res = repository.settleOrder(order, billNo, paymentMode, finalCash, finalUpi, finalCard)
                 res.onSuccess { bill ->
                     if (_cart.value.editingOrderId == order.id) {
                         _cart.value = CartState(orderType = OrderType.DINE_IN)
@@ -1014,7 +1030,7 @@ class ChopalViewModel(
 
     fun updateOrderStatus(order: RestaurantOrder, status: OrderStatus) {
         viewModelScope.launch {
-            repository.updateOrderStatus(currentUserId, order.id, status, order.tableId)
+            repository.updateOrderStatus(order.id, status, order.tableId)
                 .onSuccess { emitMessage("Order #${order.orderNumber} marked ${status.label}") }
                 .onFailure { emitMessage("Update failed: ${it.localizedMessage ?: ""}") }
         }
@@ -1022,7 +1038,7 @@ class ChopalViewModel(
 
     fun voidBill(bill: SettledBill, reason: String) {
         viewModelScope.launch {
-            repository.voidBill(currentUserId, bill.id, reason)
+            repository.voidBill(bill.id, reason)
                 .onSuccess { emitMessage("${bill.billNumber} marked as VOID") }
                 .onFailure { emitMessage("Could not void bill: ${it.localizedMessage ?: ""}") }
         }
@@ -1033,7 +1049,7 @@ class ChopalViewModel(
     fun toggleTableReservation(table: DiningTable) {
         val nextReserved = table.status != "RESERVED"
         viewModelScope.launch {
-            repository.setTableReserved(currentUserId, table.id, nextReserved)
+            repository.setTableReserved(table.id, nextReserved)
                 .onSuccess {
                     emitMessage(if (nextReserved) "${table.code} marked Reserved" else "${table.code} now Available")
                 }
@@ -1043,7 +1059,7 @@ class ChopalViewModel(
 
     fun transferTable(sourceTable: DiningTable, targetTable: DiningTable) {
         viewModelScope.launch {
-            repository.transferTableOrder(currentUserId, sourceTable, targetTable)
+            repository.transferTableOrder(sourceTable, targetTable)
                 .onSuccess {
                     if (_cart.value.editingOrderId == sourceTable.activeOrderId) {
                         _cart.update {
@@ -1080,7 +1096,7 @@ class ChopalViewModel(
             return
         }
         viewModelScope.launch {
-            repository.mergeTableOrders(currentUserId, sourceTable, targetTable, srcOrder, tgtOrder, config.value)
+            repository.mergeTableOrders(sourceTable, targetTable, srcOrder, tgtOrder, config.value)
                 .onSuccess {
                     val openId = _cart.value.editingOrderId
                     if (openId == srcOrder.id || openId == tgtOrder.id) {
@@ -1096,7 +1112,7 @@ class ChopalViewModel(
 
     fun updateConfig(updates: Map<String, Any>, toast: String? = "Settings saved") {
         viewModelScope.launch {
-            repository.updateConfigFields(currentUserId, updates)
+            repository.updateConfigFields(updates)
                 .onSuccess { if (toast != null) emitMessage(toast) }
                 .onFailure { emitMessage("Save failed: ${it.localizedMessage ?: "Try again"}") }
         }
@@ -1104,7 +1120,7 @@ class ChopalViewModel(
 
     fun saveCategory(existingId: String?, name: String, prepStation: String, sortOrder: Long) {
         viewModelScope.launch {
-            repository.saveCategory(currentUserId, existingId, name, prepStation, sortOrder)
+            repository.saveCategory(existingId, name, prepStation, sortOrder)
                 .onSuccess { emitMessage("Category saved") }
                 .onFailure { emitMessage("Error: ${it.localizedMessage ?: ""}") }
         }
@@ -1112,7 +1128,7 @@ class ChopalViewModel(
 
     fun deleteCategory(categoryId: String) {
         viewModelScope.launch {
-            repository.deleteCategory(currentUserId, categoryId)
+            repository.deleteCategory(categoryId)
                 .onSuccess { emitMessage("Category removed") }
                 .onFailure { emitMessage("Error: ${it.localizedMessage ?: ""}") }
         }
@@ -1133,7 +1149,7 @@ class ChopalViewModel(
     ) {
         viewModelScope.launch {
             repository.saveMenuItem(
-                currentUserId, existingId, name, categoryId, description,
+                existingId, name, categoryId, description,
                 price, halfPrice, veg, available, prepStation, modifiers, sortOrder
             ).onSuccess { emitMessage("Dish saved") }
                 .onFailure { emitMessage("Error: ${it.localizedMessage ?: ""}") }
@@ -1142,7 +1158,7 @@ class ChopalViewModel(
 
     fun toggleMenuItemStock(item: MenuItem) {
         viewModelScope.launch {
-            repository.toggleItemAvailability(currentUserId, item.id, !item.available)
+            repository.toggleItemAvailability(item.id, !item.available)
                 .onSuccess {
                     emitMessage(if (!item.available) "${item.name} back in stock" else "${item.name} marked out of stock")
                 }
@@ -1154,7 +1170,7 @@ class ChopalViewModel(
 
     fun deleteMenuItem(itemId: String) {
         viewModelScope.launch {
-            repository.deleteMenuItem(currentUserId, itemId)
+            repository.deleteMenuItem(itemId)
                 .onSuccess { emitMessage("Dish deleted") }
                 .onFailure { emitMessage("Error: ${it.localizedMessage ?: ""}") }
         }
@@ -1165,7 +1181,7 @@ class ChopalViewModel(
         viewModelScope.launch {
             _isBusy.value = true
             try {
-                repository.reseedDefaultMenu(currentUserId)
+                repository.reseedDefaultMenu()
                     .onSuccess { emitMessage("Default Chopal North Indian menu restored!") }
                     .onFailure { emitMessage("Restore failed: ${it.localizedMessage ?: ""}") }
             } finally {
@@ -1176,7 +1192,7 @@ class ChopalViewModel(
 
     fun saveTable(existingId: String?, code: String, name: String, zone: String, capacity: Long) {
         viewModelScope.launch {
-            repository.saveTable(currentUserId, existingId, code, name, zone, capacity)
+            repository.saveTable(existingId, code, name, zone, capacity)
                 .onSuccess { emitMessage("Table saved") }
                 .onFailure { emitMessage("Error: ${it.localizedMessage ?: ""}") }
         }
@@ -1184,7 +1200,7 @@ class ChopalViewModel(
 
     fun deleteTable(tableId: String) {
         viewModelScope.launch {
-            repository.deleteTable(currentUserId, tableId)
+            repository.deleteTable(tableId)
                 .onSuccess { emitMessage("Table deleted") }
                 .onFailure { emitMessage("Error: ${it.localizedMessage ?: ""}") }
         }

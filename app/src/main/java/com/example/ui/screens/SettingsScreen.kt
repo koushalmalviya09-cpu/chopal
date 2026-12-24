@@ -33,9 +33,10 @@ import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Logout
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Print
@@ -77,6 +78,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.data.local.LicenseManager
 import com.example.data.model.DiningTable
 import com.example.data.model.MenuCategory
 import com.example.data.model.MenuItem
@@ -105,7 +107,7 @@ fun SettingsScreen(
     pairedPrinters: List<PairedPrinterDevice>,
     printerStatusMessage: String,
     syncStatus: SyncStatus,
-    userEmail: String,
+    deviceCode: String,
     requiredBluetoothPermissions: Array<String>,
     onUpdateConfig: (Map<String, Any>, String?) -> Unit,
     onSaveCategory: (String?, String, String, Long) -> Unit,
@@ -119,7 +121,7 @@ fun SettingsScreen(
     onRefreshPrinters: () -> Unit,
     onTestKot: () -> Unit,
     onTestBill: () -> Unit,
-    onSignOut: () -> Unit
+    onLockApp: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -687,31 +689,110 @@ fun SettingsScreen(
             }
         }
 
-        // 7. Cloud Sync, Offline & Account
+        // 7. License, Support & On-Device Storage
         item {
             SettingsAccordion(
-                title = "Account & Real-Time Sync",
-                subtitle = "${syncStatus.label} • $userEmail",
+                title = "License & Support",
+                subtitle = "${syncStatus.label} • ${LicenseManager.OWNER_EMAIL}",
                 icon = Icons.Rounded.CloudDone,
-                expanded = expandedSection == "ACCOUNT",
-                testTag = "settings_section_account",
-                onToggle = { expandedSection = if (expandedSection == "ACCOUNT") "" else "ACCOUNT" }
+                expanded = expandedSection == "LICENSE",
+                testTag = "settings_section_license",
+                onToggle = { expandedSection = if (expandedSection == "LICENSE") "" else "LICENSE" }
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Signed in as: $userEmail", style = MaterialTheme.typography.bodyMedium, color = InkPrimary)
                     Text(
-                        "Sync status: ${syncStatus.label}. All tables, orders, KOTs, bills, and settings are cached on-device for offline reliability and sync in real time across devices signed into this Google account.",
+                        "Storage mode: On-Device (${syncStatus.label}). All tables, orders, KOTs, bills, and settings are saved locally on this phone with zero sign-in required.",
                         style = MaterialTheme.typography.bodySmall,
                         color = InkSecondary
                     )
-                    Button(
-                        onClick = onSignOut,
-                        colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = Color.Black),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("sign_out_button")
+                    Surface(
+                        color = CharcoalElevated,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Rounded.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Device Code", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                                Text(deviceCode, style = MaterialTheme.typography.bodyMedium, color = InkPrimary, fontWeight = FontWeight.SemiBold)
+                            }
+                            IconButton(onClick = {
+                                clipboard.setText(AnnotatedString(deviceCode))
+                                Toast.makeText(context, "Device Code copied", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy Device Code", tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
+                    Surface(
+                        color = CharcoalElevated,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("UPI Payment ID", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                                Text(LicenseManager.OWNER_UPI_ID, style = MaterialTheme.typography.bodyMedium, color = InkPrimary, fontWeight = FontWeight.SemiBold)
+                            }
+                            IconButton(onClick = {
+                                clipboard.setText(AnnotatedString(LicenseManager.OWNER_UPI_ID))
+                                Toast.makeText(context, "UPI ID copied", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy UPI ID", tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
+                    Surface(
+                        color = CharcoalElevated,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Support Email", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                                Text(LicenseManager.OWNER_EMAIL, style = MaterialTheme.typography.bodyMedium, color = InkPrimary, fontWeight = FontWeight.SemiBold)
+                            }
+                            Row {
+                                IconButton(onClick = {
+                                    clipboard.setText(AnnotatedString(LicenseManager.OWNER_EMAIL))
+                                    Toast.makeText(context, "Email copied", Toast.LENGTH_SHORT).show()
+                                }) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy Support Email", tint = MaterialTheme.colorScheme.primary)
+                                }
+                                IconButton(onClick = {
+                                    val emailIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${LicenseManager.OWNER_EMAIL}")).apply {
+                                        putExtra(Intent.EXTRA_SUBJECT, "Chopal POS Support - $deviceCode")
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(emailIntent, "Email Support"))
+                                    }.onFailure {
+                                        Toast.makeText(context, "No email app found", Toast.LENGTH_SHORT).show()
+                                    }
+                                }) {
+                                    Icon(Icons.Rounded.Email, contentDescription = "Email Support", tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = onLockApp,
+                        colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = Color.Black),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("lock_app_button")
+                    ) {
+                        Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Sign Out", fontWeight = FontWeight.Bold)
+                        Text("Lock / Activation Screen", fontWeight = FontWeight.Bold)
                     }
                 }
             }
